@@ -483,7 +483,14 @@ func instanceDetails(instanceId *string) {
 		fmt.Println("--------------------")
 		fmt.Printf("名称: %s\n", *instance.DisplayName)
 		fmt.Printf("状态: %s\n", getInstanceState(instance.LifecycleState))
-		fmt.Printf("公共IP: %s\n", strPublicIps)
+		var privateIps = make([]string, 0)
+		for _, vnic := range vnics {
+			if vnic.PrivateIp != nil && *vnic.PrivateIp != "" {
+				privateIps = append(privateIps, *vnic.PrivateIp)
+			}
+		}
+		fmt.Printf("公共IP(主): %s\n", strPublicIps)
+		fmt.Printf("内网IP(主): %s\n", strings.Join(privateIps, ","))
 		fmt.Printf("可用性域: %s\n", *instance.AvailabilityDomain)
 		fmt.Printf("配置: %s\n", *instance.Shape)
 		fmt.Printf("OCPU计数: %g\n", *instance.ShapeConfig.Ocpus)
@@ -498,7 +505,7 @@ func instanceDetails(instanceId *string) {
 		}
 		fmt.Println("--------------------")
 		fmt.Printf("\n\033[1;32m1: %s   2: %s   3: %s   4: %s   5: %s\033[0m\n", "启动", "停止", "重启", "终止", "更换公共IP")
-		fmt.Printf("\033[1;32m6: %s   7: %s   8: %s\033[0m\n", "升级/降级", "修改名称", "Oracle Cloud Agent 插件配置")
+		fmt.Printf("\033[1;32m6: %s   7: %s   8: %s   9: %s\033[0m\n", "升级/降级", "修改名称", "Oracle Cloud Agent 插件配置", "管理附加IPv4(多IP)")
 		var input string
 		var num int
 		fmt.Print("\n请输入需要执行操作的序号: ")
@@ -623,6 +630,14 @@ func instanceDetails(instanceId *string) {
 				fmt.Printf("\033[1;31m输入错误.\033[0m\n")
 			}
 			time.Sleep(1 * time.Second)
+
+		case 9:
+			if len(vnics) == 0 {
+				fmt.Printf("\033[1;31m实例已终止或获取实例VNIC失败，请稍后重试.\033[0m\n")
+				time.Sleep(1 * time.Second)
+				break
+			}
+			manageSecondaryIps(instance, vnics)
 
 		default:
 			listInstances()
@@ -2209,6 +2224,355 @@ func createPublicIp(privateIpId *string) (core.PublicIp, error) {
 	resp, err := networkClient.CreatePublicIp(ctx, req)
 	publicIp = resp.PublicIp
 	return publicIp, err
+}
+
+type ipPairInfo struct {
+	PrivateIp core.PrivateIp
+	PublicIp  core.PublicIp
+	HasPublic bool
+}
+
+// 获取实例主 VNIC
+func getPrimaryVnic(vnics []core.Vnic) (core.Vnic, error) {
+	if len(vnics) == 0 {
+		return core.Vnic{}, errors.New("未找到可用VNIC")
+	}
+	for _, v := range vnics {
+		if v.IsPrimary != nil && *v.IsPrimary {
+			return v, nil
+		}
+	}
+	return vnics[0], nil
+}
+
+// 获取分配给指定私有IP的公共IP（不触发404重试，用于快速查询）
+func getPublicIpNoRetry(privateIpId *string) (core.PublicIp, error) {
+	req := core.GetPublicIpByPrivateIpIdRequest{
+		GetPublicIpByPrivateIpIdDetails: core.GetPublicIpByPrivateIpIdDetails{
+			PrivateIpId: privateIpId,
+		},
+	}
+	resp, err := networkClient.GetPublicIpByPrivateIpId(ctx, req)
+	if err == nil && resp.PublicIp.Id == nil {
+		err = errors.New("未分配公共IP")
+	}
+	return resp.PublicIp, err
+}
+
+// 为指定VNIC创建辅助私有IPv4
+func createPrivateIp(vnicId *string) (core.PrivateIp, error) {
+	req := core.CreatePrivateIpRequest{
+		CreatePrivateIpDetails: core.CreatePrivateIpDetails{
+			VnicId: vnicId,
+		},
+	}
+	resp, err := networkClient.CreatePrivateIp(ctx, req)
+	return resp.PrivateIp, err
+}
+
+// 删除指定辅助私有IPv4
+func deletePrivateIp(privateIpId *string) (core.DeletePrivateIpResponse, error) {
+	req := core.DeletePrivateIpRequest{
+		PrivateIpId: privateIpId,
+	}
+	return networkClient.DeletePrivateIp(ctx, req)
+}
+
+// 创建预留公共IPv4并绑定到指定私有IP
+func createReservedPublicIp(compartmentId *string, privateIpId *string) (core.PublicIp, error) {
+	if compartmentId == nil || *compartmentId == "" {
+		compartmentId = common.String(oracle.Tenancy)
+	}
+	req := core.CreatePublicIpRequest{
+		CreatePublicIpDetails: core.CreatePublicIpDetails{
+			CompartmentId: compartmentId,
+			Lifetime:      core.CreatePublicIpDetailsLifetimeReserved,
+			PrivateIpId:   privateIpId,
+		},
+	}
+	resp, err := networkClient.CreatePublicIp(ctx, req)
+	return resp.PublicIp, err
+}
+
+// 获取主VNIC下的所有私有IP及对应公网IP
+func listVnicIpPairs(vnicId *string) ([]ipPairInfo, error) {
+	privateIps, err := getPrivateIps(vnicId)
+	if err != nil {
+		return nil, err
+	}
+	var primaryList []ipPairInfo
+	var secondaryList []ipPairInfo
+	for _, p := range privateIps {
+		info := ipPairInfo{PrivateIp: p}
+		pub, pubErr := getPublicIpNoRetry(p.Id)
+		if pubErr == nil && pub.IpAddress != nil && *pub.IpAddress != "" {
+			info.PublicIp = pub
+			info.HasPublic = true
+		}
+		if p.IsPrimary != nil && *p.IsPrimary {
+			primaryList = append(primaryList, info)
+		} else {
+			secondaryList = append(secondaryList, info)
+		}
+	}
+	return append(primaryList, secondaryList...), nil
+}
+
+// 打印服务器 Netplan 追加命令（自动兼容新机/老机）和出口测试命令
+func printNetplanCommands(privIps []string) {
+	if len(privIps) == 0 {
+		return
+	}
+	fmt.Printf("\n\033[1;36m=== 服务器端 Netplan 一键绑定命令（复制到 SSH 执行）===\033[0m\n")
+	fmt.Println(`IFACE=$(ip -4 -o addr show | awk '/inet 10\.0\./{print $2; exit}')`)
+	fmt.Println(`MASK=$(ip -4 -o addr show | awk '/inet 10\.0\./{split($4,a,"/"); print a[2]; exit}')`)
+	fmt.Println(`if [ ! -f /etc/netplan/60-secondary-ips.yaml ]; then printf "network:\n  version: 2\n  ethernets:\n    %s:\n      dhcp4: true\n      addresses:\n" "$IFACE" | sudo tee /etc/netplan/60-secondary-ips.yaml > /dev/null; fi`)
+	for _, ip := range privIps {
+		fmt.Printf("sudo grep -q \"%s/\" /etc/netplan/60-secondary-ips.yaml || echo \"        - %s/${MASK}\" | sudo tee -a /etc/netplan/60-secondary-ips.yaml\n", ip, ip)
+	}
+	fmt.Println("sudo chmod 600 /etc/netplan/60-secondary-ips.yaml")
+	fmt.Println("sudo cat /etc/netplan/60-secondary-ips.yaml")
+	fmt.Println("sudo netplan try")
+
+	fmt.Printf("\n\033[1;36m=== 出口公网IP验证命令 ===\033[0m\n")
+	fmt.Printf("for ip in %s; do\n", strings.Join(privIps, " "))
+	fmt.Println(`  printf "%-15s -> %s\n" "$ip" "$(curl -s --interface "$ip" --max-time 3 https://api.ipify.org || echo '无法出网')"`)
+	fmt.Println("done")
+}
+
+// 管理实例附加 IPv4（查看 / 批量添加并绑定预留公网IP / 删除）
+func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
+	vnic, err := getPrimaryVnic(vnics)
+	if err != nil {
+		printlnErr("获取主VNIC失败", err.Error())
+		time.Sleep(1 * time.Second)
+		return
+	}
+
+	compartmentId := ins.CompartmentId
+	if compartmentId == nil || *compartmentId == "" {
+		compartmentId = common.String(oracle.Tenancy)
+	}
+
+	for {
+		fmt.Println("正在获取当前实例全部 IPv4 信息...")
+		pairs, err := listVnicIpPairs(vnic.Id)
+		if err != nil {
+			printlnErr("获取IPv4列表失败", err.Error())
+			fmt.Print("按回车键返回...")
+			var pause string
+			fmt.Scanln(&pause)
+			return
+		}
+
+		primaryCount := 0
+		secondaryCount := 0
+		fmt.Printf("\n\033[1;32m实例附加 IPv4 管理\033[0m\n(当前账号: %s | 实例: %s)\n\n", oracleSection.Name(), *ins.DisplayName)
+		fmt.Println("------------------------------------------------------------")
+		w := new(tabwriter.Writer)
+		w.Init(os.Stdout, 4, 8, 2, ' ', 0)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", "序号", "类型", "内网IP", "公网IP", "公网类型")
+		for i, item := range pairs {
+			ipType := "附加IP"
+			if item.PrivateIp.IsPrimary != nil && *item.PrivateIp.IsPrimary {
+				ipType = "主IP"
+				primaryCount++
+			} else {
+				secondaryCount++
+			}
+			privAddr := "-"
+			if item.PrivateIp.IpAddress != nil {
+				privAddr = *item.PrivateIp.IpAddress
+			}
+			pubAddr := "未绑定"
+			pubLifetime := "-"
+			if item.HasPublic && item.PublicIp.IpAddress != nil {
+				pubAddr = *item.PublicIp.IpAddress
+				pubLifetime = string(item.PublicIp.Lifetime)
+			}
+			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\n", i+1, ipType, privAddr, pubAddr, pubLifetime)
+		}
+		w.Flush()
+		fmt.Println("------------------------------------------------------------")
+		fmt.Printf("共 %d 个 IPv4（主IP: %d, 附加IP: %d）\n", len(pairs), primaryCount, secondaryCount)
+		fmt.Printf("\n\033[1;32m1: %s   2: %s   3: %s   0: %s\033[0m\n", "添加附加IPv4(自动绑定预留公网IP)", "删除指定附加IPv4", "生成全部附加IP的Netplan命令", "返回实例详情")
+
+		var input string
+		fmt.Print("\n请输入需要执行操作的序号: ")
+		_, scanErr := fmt.Scanln(&input)
+		if scanErr != nil || input == "" || input == "0" {
+			return
+		}
+
+		switch input {
+		case "1":
+			fmt.Print("请输入要新增的附加IP数量 (建议1~2, 单次上限10, 直接回车取消): ")
+			var countStr string
+			_, err := fmt.Scanln(&countStr)
+			if err != nil || countStr == "" {
+				continue
+			}
+			count, convErr := strconv.Atoi(countStr)
+			if convErr != nil || count < 1 || count > 10 {
+				fmt.Printf("\033[1;31m输入错误！请输入 1~10 之间的整数。\033[0m\n")
+				time.Sleep(1 * time.Second)
+				continue
+			}
+
+			fmt.Printf("确定为实例 [%s] 新增 %d 个附加内网IP并一对一绑定预留公网IP？(输入 y 并回车): ", *ins.DisplayName, count)
+			var confirm string
+			fmt.Scanln(&confirm)
+			if !strings.EqualFold(confirm, "y") {
+				continue
+			}
+
+			type addedItem struct {
+				PrivIp string
+				PubIp  string
+			}
+			var addedList []addedItem
+			var addedPrivIps []string
+
+			for i := 0; i < count; i++ {
+				fmt.Printf("\n[%d/%d] 正在创建辅助内网IP...\n", i+1, count)
+				priv, privErr := createPrivateIp(vnic.Id)
+				if privErr != nil {
+					printlnErr(fmt.Sprintf("[%d/%d] 创建辅助内网IP失败", i+1, count), privErr.Error())
+					break
+				}
+				privAddr := ""
+				if priv.IpAddress != nil {
+					privAddr = *priv.IpAddress
+				}
+				fmt.Printf("  -> 辅助内网IP创建成功: %s\n", privAddr)
+
+				fmt.Printf("[%d/%d] 正在申请预留公网IP并绑定到 %s ...\n", i+1, count, privAddr)
+				pub, pubErr := createReservedPublicIp(compartmentId, priv.Id)
+				if pubErr != nil {
+					printlnErr(fmt.Sprintf("[%d/%d] 申请或绑定预留公网IP失败，正在回滚删除刚创建的内网IP", i+1, count), pubErr.Error())
+					_, delErr := deletePrivateIp(priv.Id)
+					if delErr != nil {
+						printlnErr("回滚删除辅助内网IP失败，请手动检查", delErr.Error())
+					} else {
+						fmt.Println("  -> 已自动回滚删除空白辅助内网IP")
+					}
+					break
+				}
+				pubAddr := ""
+				if pub.IpAddress != nil {
+					pubAddr = *pub.IpAddress
+				}
+				fmt.Printf("\033[1;32m  -> 绑定成功! 内网IP: %s  <==>  公网IP: %s\033[0m\n", privAddr, pubAddr)
+				addedList = append(addedList, addedItem{PrivIp: privAddr, PubIp: pubAddr})
+				addedPrivIps = append(addedPrivIps, privAddr)
+
+				if i < count-1 {
+					time.Sleep(2 * time.Second)
+				}
+			}
+
+			if len(addedList) > 0 {
+				fmt.Printf("\n\033[1;32m=== 本次新增 IP 对照表（成功 %d/%d 个）===\033[0m\n", len(addedList), count)
+				tw := new(tabwriter.Writer)
+				tw.Init(os.Stdout, 4, 8, 2, ' ', 0)
+				fmt.Fprintf(tw, "%s\t%s\n", "内网IP", "公网IP")
+				for _, item := range addedList {
+					fmt.Fprintf(tw, "%s\t%s\n", item.PrivIp, item.PubIp)
+				}
+				tw.Flush()
+				printNetplanCommands(addedPrivIps)
+			}
+			fmt.Print("\n按回车键刷新 IP 列表...")
+			var pause string
+			fmt.Scanln(&pause)
+
+		case "2":
+			if secondaryCount == 0 {
+				fmt.Printf("\033[1;31m当前实例没有可删除的附加IP。\033[0m\n")
+				time.Sleep(1 * time.Second)
+				continue
+			}
+			fmt.Print("请输入要删除的附加IP序号 (只能删类型为\"附加IP\"的条目, 直接回车取消): ")
+			var idxStr string
+			_, err := fmt.Scanln(&idxStr)
+			if err != nil || idxStr == "" {
+				continue
+			}
+			idx, convErr := strconv.Atoi(idxStr)
+			if convErr != nil || idx < 1 || idx > len(pairs) {
+				fmt.Printf("\033[1;31m序号输入错误！\033[0m\n")
+				time.Sleep(1 * time.Second)
+				continue
+			}
+			target := pairs[idx-1]
+			if target.PrivateIp.IsPrimary != nil && *target.PrivateIp.IsPrimary {
+				fmt.Printf("\033[1;31m不允许删除主IP！请选择类型为\"附加IP\"的序号。\033[0m\n")
+				time.Sleep(1 * time.Second)
+				continue
+			}
+
+			privAddr := ""
+			if target.PrivateIp.IpAddress != nil {
+				privAddr = *target.PrivateIp.IpAddress
+			}
+			pubAddr := "无"
+			if target.HasPublic && target.PublicIp.IpAddress != nil {
+				pubAddr = *target.PublicIp.IpAddress
+			}
+
+			fmt.Printf("确定删除附加内网IP [%s] 及其绑定的预留公网IP [%s]？(输入 y 并回车): ", privAddr, pubAddr)
+			var confirm string
+			fmt.Scanln(&confirm)
+			if !strings.EqualFold(confirm, "y") {
+				continue
+			}
+
+			if target.HasPublic && target.PublicIp.Id != nil {
+				fmt.Printf("正在删除并释放预留公网IP %s ...\n", pubAddr)
+				_, delPubErr := deletePublicIp(target.PublicIp.Id)
+				if delPubErr != nil {
+					printlnErr("删除预留公网IP失败", delPubErr.Error())
+					fmt.Print("按回车键继续...")
+					var pause string
+					fmt.Scanln(&pause)
+					continue
+				}
+				time.Sleep(1 * time.Second)
+			}
+
+			fmt.Printf("正在删除辅助内网IP %s ...\n", privAddr)
+			_, delPrivErr := deletePrivateIp(target.PrivateIp.Id)
+			if delPrivErr != nil {
+				printlnErr("删除辅助内网IP失败", delPrivErr.Error())
+			} else {
+				fmt.Printf("\033[1;32m删除成功！提示：如需彻底清理，请同步从服务器 /etc/netplan/60-secondary-ips.yaml 移除 %s。\033[0m\n", privAddr)
+			}
+			fmt.Print("按回车键刷新 IP 列表...")
+			var pause string
+			fmt.Scanln(&pause)
+
+		case "3":
+			var secIps []string
+			for _, item := range pairs {
+				if (item.PrivateIp.IsPrimary == nil || !*item.PrivateIp.IsPrimary) && item.PrivateIp.IpAddress != nil {
+					secIps = append(secIps, *item.PrivateIp.IpAddress)
+				}
+			}
+			if len(secIps) == 0 {
+				fmt.Printf("\033[1;31m当前实例暂无附加IP。\033[0m\n")
+				time.Sleep(1 * time.Second)
+				continue
+			}
+			printNetplanCommands(secIps)
+			fmt.Print("\n按回车键返回列表...")
+			var pause string
+			fmt.Scanln(&pause)
+
+		default:
+			fmt.Printf("\033[1;31m输入错误，请重新输入！\033[0m\n")
+			time.Sleep(1 * time.Second)
+		}
+	}
 }
 
 // 更新保留公共IP
