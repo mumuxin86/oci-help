@@ -46,7 +46,6 @@ import (
 	"time"
 
 	"github.com/oracle/oci-go-sdk/v54/common"
-	"github.com/oracle/oci-go-sdk/v54/computeinstanceagent"
 	"github.com/oracle/oci-go-sdk/v54/core"
 	"github.com/oracle/oci-go-sdk/v54/example/helpers"
 	"github.com/oracle/oci-go-sdk/v54/identity"
@@ -287,7 +286,7 @@ func initVar(oracleSec *ini.Section) (err error) {
 func showMainMenu() {
 	for {
 		fmt.Printf("\n%s欢迎使用甲骨文实例管理工具%s\n(当前账号: %s | 区域: %s)\n\n", cGreen, cReset, oracleSection.Name(), oracle.Region)
-		fmt.Printf("%s1.%s 查看实例 (多IP管理 / 免SSH远程命令)\n", cCyan, cReset)
+		fmt.Printf("%s1.%s 查看实例 (含附加IPv4多IP管理)\n", cCyan, cReset)
 		fmt.Printf("%s2.%s 创建实例\n", cCyan, cReset)
 		fmt.Printf("%s3.%s 管理引导卷\n", cCyan, cReset)
 		fmt.Printf("%s4.%s 安全列表 (防火墙端口管理)\n", cCyan, cReset)
@@ -546,8 +545,7 @@ func instanceDetails(instanceId *string) {
 		fmt.Println("----------------------------------------")
 		fmt.Printf("\n%s1: 启动   2: 停止   3: 重启   4: 终止   5: 换主公网IP%s\n", cGreen, cReset)
 		fmt.Printf("%s6: 升降配 7: 改名   8: Agent插件配置%s\n", cGreen, cReset)
-		fmt.Printf("%s9: 管理附加IPv4(多IP)   10: 免SSH远程执行命令%s\n", cGreen, cReset)
-		fmt.Printf("%s0: 返回实例列表%s\n", cGreen, cReset)
+		fmt.Printf("%s9: 管理附加IPv4(多IP)   0: 返回实例列表%s\n", cGreen, cReset)
 		fmt.Print("\n请输入需要执行操作的序号: ")
 		input := readLine()
 		num, _ := strconv.Atoi(input)
@@ -679,9 +677,6 @@ func instanceDetails(instanceId *string) {
 				break
 			}
 			manageSecondaryIps(instance, vnics)
-
-		case 10:
-			manageRunCommand(instance)
 
 		default:
 			listInstances()
@@ -2442,7 +2437,7 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 		fmt.Println("------------------------------------------------------------")
 		fmt.Printf("共 %d 个 IPv4（主IP: %d, 附加IP: %d）\n", len(pairs), primaryCount, secondaryCount)
 		fmt.Printf("\n%s1: 添加附加IPv4(绑预留IP)   2: 删除指定附加IPv4%s\n", cGreen, cReset)
-		fmt.Printf("%s3: 生成Netplan绑定命令      4: 云助手一键应用Netplan   0: 返回%s\n", cGreen, cReset)
+		fmt.Printf("%s3: 生成全部附加IP的Netplan命令   0: 返回实例详情%s\n", cGreen, cReset)
 
 		fmt.Print("\n请输入需要执行操作的序号: ")
 		input := readLine()
@@ -2525,11 +2520,6 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 				}
 				tw.Flush()
 				printNetplanCommands(addedPrivIps)
-				fmt.Print("\n是否通过免SSH云助手自动写入Netplan并验证出口？(输入 y 执行, 其他键跳过): ")
-				if strings.EqualFold(readLine(), "y") {
-					script := buildNetplanApplyScript(addedPrivIps)
-					executeAndPrintAgentCommand(ins, "netplan-apply", script, 90)
-				}
 			}
 			pauseEnter("\n按回车键刷新 IP 列表...")
 
@@ -2607,25 +2597,6 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 			}
 			printNetplanCommands(secIps)
 			pauseEnter("\n按回车键返回列表...")
-
-		case "4":
-			var secIps []string
-			for _, item := range pairs {
-				if (item.PrivateIp.IsPrimary == nil || !*item.PrivateIp.IsPrimary) && item.PrivateIp.IpAddress != nil {
-					secIps = append(secIps, *item.PrivateIp.IpAddress)
-				}
-			}
-			if len(secIps) == 0 {
-				fmt.Printf("%s当前实例暂无附加IP。%s\n", cRed, cReset)
-				time.Sleep(1 * time.Second)
-				continue
-			}
-			fmt.Printf("即将通过云助手把以下 %d 个附加IP写入 Netplan 并立即生效（不需SSH）: %s\n确定执行? (输入 y 并回车): ", len(secIps), strings.Join(secIps, ", "))
-			if strings.EqualFold(readLine(), "y") {
-				script := buildNetplanApplyScript(secIps)
-				executeAndPrintAgentCommand(ins, "netplan-apply-all", script, 90)
-				pauseEnter("\n按回车键返回列表...")
-			}
 
 		default:
 			fmt.Printf(cRed + "输入错误，请重新输入！" + cReset + "\n")
@@ -3989,191 +3960,4 @@ func showCurrentMonthCost() {
 		fmt.Printf("%s本月合计: %.4f %s%s\n", cGreen, total, currency, cReset)
 	}
 	pauseEnter("\n按回车键返回主菜单...")
-}
-
-// ==================== 功能 E：免 SSH 远程下发命令 ====================
-
-func getAgentClient() (computeinstanceagent.ComputeInstanceAgentClient, error) {
-	client, err := computeinstanceagent.NewComputeInstanceAgentClientWithConfigurationProvider(provider)
-	if err != nil {
-		return client, err
-	}
-	setProxyOrNot(&client.BaseClient)
-	return client, nil
-}
-
-// 构造非交互式 Netplan 应用脚本（使用 netplan generate + apply，避免 netplan try 等待回车超时）
-func buildNetplanApplyScript(privIps []string) string {
-	var b strings.Builder
-	b.WriteString("set -e\n")
-	b.WriteString(`IFACE=$(ip -4 -o addr show | awk '/inet 10\.0\./{print $2; exit}')` + "\n")
-	b.WriteString(`MASK=$(ip -4 -o addr show | awk '/inet 10\.0\./{split($4,a,"/"); print a[2]; exit}')` + "\n")
-	b.WriteString(`if [ -z "$IFACE" ] || [ -z "$MASK" ]; then echo "未能识别 10.0.x.x 主网卡或掩码"; exit 1; fi` + "\n")
-	b.WriteString(`if [ ! -f /etc/netplan/60-secondary-ips.yaml ]; then printf "network:\n  version: 2\n  ethernets:\n    %s:\n      dhcp4: true\n      addresses:\n" "$IFACE" | sudo tee /etc/netplan/60-secondary-ips.yaml > /dev/null; fi` + "\n")
-	for _, ip := range privIps {
-		b.WriteString(fmt.Sprintf(`sudo grep -q "%s/" /etc/netplan/60-secondary-ips.yaml || echo "        - %s/${MASK}" | sudo tee -a /etc/netplan/60-secondary-ips.yaml > /dev/null`+"\n", ip, ip))
-	}
-	b.WriteString("sudo chmod 600 /etc/netplan/60-secondary-ips.yaml\n")
-	b.WriteString("sudo netplan generate\n")
-	b.WriteString("sudo netplan apply\n")
-	b.WriteString("sleep 2\n")
-	b.WriteString("echo '=== 当前 Netplan ==='\n")
-	b.WriteString("sudo cat /etc/netplan/60-secondary-ips.yaml\n")
-	b.WriteString("echo '=== 出口公网IP验证 ==='\n")
-	b.WriteString(fmt.Sprintf("for ip in %s; do\n", strings.Join(privIps, " ")))
-	b.WriteString(`  printf "%-15s -> %s\n" "$ip" "$(curl -s --interface "$ip" --max-time 4 https://api.ipify.org || echo '无法出网')"` + "\n")
-	b.WriteString("done\n")
-	return b.String()
-}
-
-func executeAndPrintAgentCommand(ins core.Instance, displayName string, script string, timeoutSec int) {
-	if ins.AgentConfig != nil && ins.AgentConfig.IsManagementDisabled != nil && *ins.AgentConfig.IsManagementDisabled {
-		fmt.Printf("%s提示: 当前实例的 Oracle Cloud Agent 管理插件已禁用，无法免SSH下发命令。%s\n", cRed, cReset)
-		return
-	}
-	ac, err := getAgentClient()
-	if err != nil {
-		printlnErr("创建云助手客户端失败", err.Error())
-		return
-	}
-	compId := ins.CompartmentId
-	if compId == nil || *compId == "" {
-		compId = common.String(oracle.Tenancy)
-	}
-	if timeoutSec < 30 {
-		timeoutSec = 30
-	}
-	fmt.Printf("\n正在下发远程命令 [%s] 到实例 [%s] ...\n", displayName, ptrStr(ins.DisplayName))
-	createResp, err := ac.CreateInstanceAgentCommand(ctx, computeinstanceagent.CreateInstanceAgentCommandRequest{
-		CreateInstanceAgentCommandDetails: computeinstanceagent.CreateInstanceAgentCommandDetails{
-			CompartmentId:             compId,
-			DisplayName:               common.String(displayName),
-			ExecutionTimeOutInSeconds: common.Int(timeoutSec),
-			Target: &computeinstanceagent.InstanceAgentCommandTarget{
-				InstanceId: ins.Id,
-			},
-			Content: &computeinstanceagent.InstanceAgentCommandContent{
-				Source: computeinstanceagent.InstanceAgentCommandSourceViaTextDetails{
-					Text: common.String(script),
-				},
-				Output: computeinstanceagent.InstanceAgentCommandOutputViaTextDetails{},
-			},
-		},
-	})
-	if err != nil {
-		printlnErr("下发命令失败", err.Error())
-		return
-	}
-	cmdId := createResp.InstanceAgentCommand.Id
-	fmt.Println("命令已下发，正在等待服务器 Oracle Cloud Agent 执行返回（通常 5~25 秒）...")
-
-	deadline := time.Now().Add(time.Duration(timeoutSec+30) * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(3 * time.Second)
-		execResp, eErr := ac.GetInstanceAgentCommandExecution(ctx, computeinstanceagent.GetInstanceAgentCommandExecutionRequest{
-			InstanceAgentCommandId: cmdId,
-			InstanceId:             ins.Id,
-		})
-		if eErr != nil {
-			if se, ok := common.IsServiceError(eErr); ok && se.GetHTTPStatusCode() == 404 {
-				fmt.Print(".")
-				continue
-			}
-			fmt.Println()
-			printlnErr("查询命令执行结果失败", eErr.Error())
-			return
-		}
-		ex := execResp.InstanceAgentCommandExecution
-		state := strings.ToUpper(string(ex.LifecycleState))
-		if state == "ACCEPTED" || state == "IN_PROGRESS" || state == "" {
-			fmt.Print(".")
-			continue
-		}
-		fmt.Printf("\n%s执行完成，状态: %s (投递状态: %s)%s\n", cCyan, state, string(ex.DeliveryState), cReset)
-		fmt.Println("----------------------------------------")
-		if ex.Content != nil {
-			switch out := ex.Content.(type) {
-			case computeinstanceagent.InstanceAgentCommandExecutionOutputViaTextDetails:
-				if out.ExitCode != nil {
-					fmt.Printf("退出码: %d\n", *out.ExitCode)
-				}
-				if out.Message != nil && *out.Message != "" {
-					fmt.Printf("信息: %s\n", *out.Message)
-				}
-				if out.Text != nil && *out.Text != "" {
-					fmt.Println(strings.TrimSpace(*out.Text))
-				}
-			case *computeinstanceagent.InstanceAgentCommandExecutionOutputViaTextDetails:
-				if out != nil {
-					if out.ExitCode != nil {
-						fmt.Printf("退出码: %d\n", *out.ExitCode)
-					}
-					if out.Message != nil && *out.Message != "" {
-						fmt.Printf("信息: %s\n", *out.Message)
-					}
-					if out.Text != nil && *out.Text != "" {
-						fmt.Println(strings.TrimSpace(*out.Text))
-					}
-				}
-			default:
-				fmt.Printf("输出内容: %v\n", ex.Content)
-			}
-		} else {
-			fmt.Println("(无文本输出)")
-		}
-		fmt.Println("----------------------------------------")
-		return
-	}
-	fmt.Printf("\n%s等待命令执行结果超时，请稍后重试或确认服务器 Run Command 插件运行正常。%s\n", cYellow, cReset)
-}
-
-func manageRunCommand(ins core.Instance) {
-	for {
-		fmt.Printf("\n%s免 SSH 远程下发命令 (Oracle Cloud Agent)%s\n(实例: %s | 状态: %s)\n\n",
-			cGreen, cReset, ptrStr(ins.DisplayName), strings.TrimSpace(getInstanceState(ins.LifecycleState)))
-		fmt.Printf("%s1.%s 查看当前网卡与全部 IP (ip -4 addr)\n", cCyan, cReset)
-		fmt.Printf("%s2.%s 查看 Netplan 附加 IP 配置\n", cCyan, cReset)
-		fmt.Printf("%s3.%s 查看监听端口与防火墙状态 (ss / ufw)\n", cCyan, cReset)
-		fmt.Printf("%s4.%s 重启 3X-UI / x-ui 服务\n", cCyan, cReset)
-		fmt.Printf("%s5.%s 救砖: 临时关闭 ufw 防火墙并允许 SSH(22)\n", cCyan, cReset)
-		fmt.Printf("%s6.%s 自定义输入单行 Shell 命令执行\n", cCyan, cReset)
-		fmt.Printf("%s0.%s 返回实例详情\n", cCyan, cReset)
-		fmt.Print("\n请选择操作序号: ")
-		op := readLine()
-		if op == "" || op == "0" {
-			return
-		}
-		switch op {
-		case "1":
-			executeAndPrintAgentCommand(ins, "check-ip", "ip -4 -br addr", 60)
-		case "2":
-			executeAndPrintAgentCommand(ins, "check-netplan", "sudo ls -la /etc/netplan && sudo cat /etc/netplan/60-secondary-ips.yaml 2>&1 || true", 60)
-		case "3":
-			executeAndPrintAgentCommand(ins, "check-ports", "sudo ss -tulnp | head -n 40; echo '---UFW---'; sudo ufw status 2>&1 || true", 60)
-		case "4":
-			fmt.Print("确定重启 x-ui 服务? (输入 y 并回车): ")
-			if strings.EqualFold(readLine(), "y") {
-				executeAndPrintAgentCommand(ins, "restart-xui", "sudo systemctl restart x-ui && sudo systemctl status x-ui --no-pager | head -n 15", 60)
-			}
-		case "5":
-			fmt.Printf("%s将执行: 关闭 ufw 并清空拦截规则以恢复 SSH 访问。%s\n确定执行? (输入 y 并回车): ", cYellow, cReset)
-			if strings.EqualFold(readLine(), "y") {
-				executeAndPrintAgentCommand(ins, "rescue-fw", "sudo ufw allow 22/tcp 2>&1 || true; sudo ufw disable 2>&1 || true; sudo iptables -P INPUT ACCEPT; sudo iptables -F", 60)
-			}
-		case "6":
-			fmt.Print("请输入要执行的 Shell 命令 (直接回车取消): ")
-			customCmd := readLine()
-			if customCmd == "" {
-				continue
-			}
-			fmt.Printf("确定在实例 [%s] 上执行:\n  %s\n(输入 y 并回车): ", ptrStr(ins.DisplayName), customCmd)
-			if strings.EqualFold(readLine(), "y") {
-				executeAndPrintAgentCommand(ins, "custom-cmd", customCmd, 90)
-			}
-		default:
-			fmt.Printf("%s输入错误。%s\n", cRed, cReset)
-			continue
-		}
-		pauseEnter("\n按回车键继续...")
-	}
 }
