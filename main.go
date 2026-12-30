@@ -23,6 +23,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -37,6 +38,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,9 +46,12 @@ import (
 	"time"
 
 	"github.com/oracle/oci-go-sdk/v54/common"
+	"github.com/oracle/oci-go-sdk/v54/computeinstanceagent"
 	"github.com/oracle/oci-go-sdk/v54/core"
 	"github.com/oracle/oci-go-sdk/v54/example/helpers"
 	"github.com/oracle/oci-go-sdk/v54/identity"
+	"github.com/oracle/oci-go-sdk/v54/limits"
+	"github.com/oracle/oci-go-sdk/v54/usageapi"
 	"gopkg.in/ini.v1"
 )
 
@@ -77,6 +82,14 @@ var (
 	editMessageUrl      string
 	EACH                bool
 	availabilityDomains []identity.AvailabilityDomain
+	stdinReader         = bufio.NewReader(os.Stdin)
+
+	// 终端颜色变量（在不支持 ANSI 的 Windows 传统 cmd 中自动清空，避免 □[1;32m 乱码）
+	cReset  = "\033[0m"
+	cRed    = "\033[1;31m"
+	cGreen  = "\033[1;32m"
+	cYellow = "\033[1;33m"
+	cCyan   = "\033[1;36m"
 )
 
 type Oracle struct {
@@ -120,12 +133,17 @@ type Result struct {
 }
 
 func main() {
+	initConsoleColors()
 	flag.StringVar(&configFilePath, "config", defConfigFilePath, "配置文件路径")
 	flag.StringVar(&configFilePath, "c", defConfigFilePath, "配置文件路径")
 	flag.Parse()
 
 	cfg, err := ini.Load(configFilePath)
-	helpers.FatalIfError(err)
+	if err != nil {
+		printlnErr("加载配置文件失败 ("+configFilePath+")", err.Error())
+		pauseOnWindowsExit()
+		return
+	}
 	defSec := cfg.Section(ini.DefaultSection)
 	proxy = defSec.Key("proxy").Value()
 	token = defSec.Key("token").Value()
@@ -155,7 +173,8 @@ func main() {
 		}
 	}
 	if len(oracleSections) == 0 {
-		fmt.Printf("\033[1;31m未找到正确的配置信息, 请参考链接文档配置相关信息。链接: https://github.com/lemoex/oci-help\033[0m\n")
+		fmt.Printf("%s未找到正确的配置信息, 请参考链接文档配置相关信息。链接: https://github.com/lemoex/oci-help%s\n", cRed, cReset)
+		pauseOnWindowsExit()
 		return
 	}
 	instanceBaseSection = cfg.Section("INSTANCE")
@@ -167,21 +186,20 @@ func listOracleAccount() {
 	if len(oracleSections) == 1 {
 		oracleSection = oracleSections[0]
 	} else {
-		fmt.Printf("\n\033[1;32m%s\033[0m\n\n", "欢迎使用甲骨文实例管理工具")
-		w := new(tabwriter.Writer)
-		w.Init(os.Stdout, 4, 8, 1, '\t', 0)
-		fmt.Fprintf(w, "%s\t%s\t\n", "序号", "账号")
+		fmt.Printf("\n" + cGreen + "%s" + cReset + "\n\n", "欢迎使用甲骨文实例管理工具")
+		fmt.Printf("%s  %s\n", padRight("序号", 6), "账号")
+		fmt.Println("----------------------------------------")
 		for i, section := range oracleSections {
-			fmt.Fprintf(w, "%d\t%s\t\n", i+1, section.Name())
+			fmt.Printf("%s  %s\n", padRight(strconv.Itoa(i+1), 6), section.Name())
 		}
-		w.Flush()
-		fmt.Printf("\n")
+		fmt.Println("----------------------------------------")
+		fmt.Println("提示: 输入 oci 批量创建 | 输入 ip 导出全部账号IP | 直接回车退出")
 		var input string
 		var index int
 		for {
 			fmt.Print("请输入账号对应的序号进入相关操作: ")
-			_, err := fmt.Scanln(&input)
-			if err != nil {
+			input = readLine()
+			if input == "" {
 				return
 			}
 			if strings.EqualFold(input, "oci") {
@@ -199,7 +217,7 @@ func listOracleAccount() {
 			} else {
 				index = 0
 				input = ""
-				fmt.Printf("\033[1;31m错误! 请输入正确的序号\033[0m\n")
+				fmt.Printf(cRed + "错误! 请输入正确的序号" + cReset + "\n")
 			}
 		}
 		oracleSection = oracleSections[index-1]
@@ -216,6 +234,7 @@ func listOracleAccount() {
 	availabilityDomains, err = ListAvailabilityDomains()
 	if err != nil {
 		printlnErr("获取可用性域失败", err.Error())
+		pauseOnWindowsExit()
 		return
 	}
 
@@ -266,35 +285,58 @@ func initVar(oracleSec *ini.Section) (err error) {
 }
 
 func showMainMenu() {
-	fmt.Printf("\n\033[1;32m欢迎使用甲骨文实例管理工具\033[0m \n(当前账号: %s)\n\n", oracleSection.Name())
-	fmt.Printf("\033[1;36m%s\033[0m %s\n", "1.", "查看实例")
-	fmt.Printf("\033[1;36m%s\033[0m %s\n", "2.", "创建实例")
-	fmt.Printf("\033[1;36m%s\033[0m %s\n", "3.", "管理引导卷")
-	fmt.Print("\n请输入序号进入相关操作: ")
-	var input string
-	var num int
-	fmt.Scanln(&input)
-	if strings.EqualFold(input, "oci") {
-		batchLaunchInstances(oracleSection)
-		showMainMenu()
-		return
-	} else if strings.EqualFold(input, "ip") {
-		IPsFilePath := IPsFilePrefix + "-" + time.Now().Format("2006-01-02-150405.txt")
-		batchListInstancesIp(IPsFilePath, oracleSection)
-		showMainMenu()
-		return
-	}
-	num, _ = strconv.Atoi(input)
-	switch num {
-	case 1:
-		listInstances()
-	case 2:
-		listLaunchInstanceTemplates()
-	case 3:
-		listBootVolumes()
-	default:
+	for {
+		fmt.Printf("\n%s欢迎使用甲骨文实例管理工具%s\n(当前账号: %s | 区域: %s)\n\n", cGreen, cReset, oracleSection.Name(), oracle.Region)
+		fmt.Printf("%s1.%s 查看实例 (多IP管理 / 免SSH远程命令)\n", cCyan, cReset)
+		fmt.Printf("%s2.%s 创建实例\n", cCyan, cReset)
+		fmt.Printf("%s3.%s 管理引导卷\n", cCyan, cReset)
+		fmt.Printf("%s4.%s 安全列表 (防火墙端口管理)\n", cCyan, cReset)
+		fmt.Printf("%s5.%s 预留公网IP池 (清理 / 换绑)\n", cCyan, cReset)
+		fmt.Printf("%s6.%s 账号配额与剩余额度查询\n", cCyan, cReset)
+		fmt.Printf("%s7.%s 当月账单费用查询\n", cCyan, cReset)
 		if len(oracleSections) > 1 {
-			listOracleAccount()
+			fmt.Println("(输入 oci 批量创建 | ip 导出全部IP | 直接回车切换账号)")
+		} else {
+			fmt.Println("(输入 oci 批量创建 | ip 导出全部IP | 直接回车退出)")
+		}
+		fmt.Print("\n请输入序号进入相关操作: ")
+		input := readLine()
+		if strings.EqualFold(input, "oci") {
+			batchLaunchInstances(oracleSection)
+			continue
+		} else if strings.EqualFold(input, "ip") {
+			IPsFilePath := IPsFilePrefix + "-" + time.Now().Format("2006-01-02-150405.txt")
+			batchListInstancesIp(IPsFilePath, oracleSection)
+			pauseEnter("按回车键返回主菜单...")
+			continue
+		}
+		num, _ := strconv.Atoi(input)
+		switch num {
+		case 1:
+			listInstances()
+			return
+		case 2:
+			listLaunchInstanceTemplates()
+			return
+		case 3:
+			listBootVolumes()
+			return
+		case 4:
+			manageSecurityLists()
+		case 5:
+			manageReservedPublicIps()
+		case 6:
+			showAccountLimits()
+		case 7:
+			showCurrentMonthCost()
+		default:
+			if input == "" {
+				if len(oracleSections) > 1 {
+					listOracleAccount()
+				}
+				return
+			}
+			fmt.Printf("%s输入错误，请输入 1~7 或直接回车。%s\n", cRed, cReset)
 		}
 	}
 }
@@ -317,60 +359,55 @@ func listInstances() {
 
 	if err != nil {
 		printlnErr("获取失败, 回车返回上一级菜单.", err.Error())
-		fmt.Scanln()
+		pauseEnter("")
 		showMainMenu()
 		return
 	}
 	if len(instances) == 0 {
-		fmt.Printf("\033[1;32m实例为空, 回车返回上一级菜单.\033[0m")
-		fmt.Scanln()
+		fmt.Printf("%s实例为空, 回车返回上一级菜单.%s\n", cGreen, cReset)
+		pauseEnter("")
 		showMainMenu()
 		return
 	}
-	fmt.Printf("\n\033[1;32m实例信息\033[0m \n(当前账号: %s)\n\n", oracleSection.Name())
-	w := new(tabwriter.Writer)
-	w.Init(os.Stdout, 4, 8, 1, '\t', 0)
-	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t\n", "序号", "名称", "状态　　", "配置")
-	//fmt.Printf("%-5s %-28s %-18s %-20s\n", "序号", "名称", "公共IP", "配置")
-	for i, ins := range instances {
-		// 获取实例公共IP
-		/*
-			var strIps string
-			ips, err := getInstancePublicIps(ctx, computeClient, networkClient, ins.Id)
-			if err != nil {
-				strIps = err.Error()
-			} else {
-				strIps = strings.Join(ips, ",")
-			}
-		*/
-		//fmt.Printf("%-7d %-30s %-20s %-20s\n", i+1, *ins.DisplayName, strIps, *ins.Shape)
-
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t\n", i+1, *ins.DisplayName, getInstanceState(ins.LifecycleState), *ins.Shape)
+	fmt.Printf("\n" + cGreen + "实例信息" + cReset + " \n(当前账号: %s)\n\n", oracleSection.Name())
+	maxNameW := 16
+	for _, ins := range instances {
+		if w := strWidth(ptrStr(ins.DisplayName)); w > maxNameW {
+			maxNameW = w
+		}
 	}
-	w.Flush()
-	fmt.Println("--------------------")
-	fmt.Printf("\n\033[1;32ma: %s   b: %s   c: %s   d: %s\033[0m\n", "启动全部", "停止全部", "重启全部", "终止全部")
+	if maxNameW > 26 {
+		maxNameW = 26
+	}
+	fmt.Printf("%s  %s  %s  %s\n", padRight("序号", 4), padRight("名称", maxNameW), padRight("状态", 8), "配置")
+	fmt.Println("------------------------------------------------------------------")
+	for i, ins := range instances {
+		name := truncateWidth(ptrStr(ins.DisplayName), maxNameW)
+		state := strings.TrimSpace(getInstanceState(ins.LifecycleState))
+		fmt.Printf("%s  %s  %s  %s\n", padRight(strconv.Itoa(i+1), 4), padRight(name, maxNameW), padRight(state, 8), ptrStr(ins.Shape))
+	}
+	fmt.Println("------------------------------------------------------------------")
+	fmt.Printf("\n%sa: 启动全部  b: 停止全部  c: 重启全部  d: 终止全部  (回车返回)%s\n", cGreen, cReset)
 	var input string
 	var index int
 	for {
 		fmt.Print("请输入序号查看实例详细信息: ")
-		_, err := fmt.Scanln(&input)
-		if err != nil {
+		input = readLine()
+		if input == "" {
 			showMainMenu()
 			return
 		}
 		switch input {
 		case "a":
 			fmt.Printf("确定启动全部实例？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				for _, ins := range instances {
 					_, err := instanceAction(ins.Id, core.InstanceActionActionStart)
 					if err != nil {
-						fmt.Printf("\033[1;31m实例 %s 启动失败.\033[0m %s\n", *ins.DisplayName, err.Error())
+						fmt.Printf(cRed + "实例 %s 启动失败." + cReset + " %s\n", *ins.DisplayName, err.Error())
 					} else {
-						fmt.Printf("\033[1;32m实例 %s 启动成功.\033[0m\n", *ins.DisplayName)
+						fmt.Printf(cGreen + "实例 %s 启动成功." + cReset + "\n", *ins.DisplayName)
 					}
 				}
 			} else {
@@ -381,15 +418,14 @@ func listInstances() {
 			return
 		case "b":
 			fmt.Printf("确定停止全部实例？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				for _, ins := range instances {
 					_, err := instanceAction(ins.Id, core.InstanceActionActionSoftstop)
 					if err != nil {
-						fmt.Printf("\033[1;31m实例 %s 停止失败.\033[0m %s\n", *ins.DisplayName, err.Error())
+						fmt.Printf(cRed + "实例 %s 停止失败." + cReset + " %s\n", *ins.DisplayName, err.Error())
 					} else {
-						fmt.Printf("\033[1;32m实例 %s 停止成功.\033[0m\n", *ins.DisplayName)
+						fmt.Printf(cGreen + "实例 %s 停止成功." + cReset + "\n", *ins.DisplayName)
 					}
 				}
 			} else {
@@ -400,15 +436,14 @@ func listInstances() {
 			return
 		case "c":
 			fmt.Printf("确定重启全部实例？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				for _, ins := range instances {
 					_, err := instanceAction(ins.Id, core.InstanceActionActionSoftreset)
 					if err != nil {
-						fmt.Printf("\033[1;31m实例 %s 重启失败.\033[0m %s\n", *ins.DisplayName, err.Error())
+						fmt.Printf(cRed + "实例 %s 重启失败." + cReset + " %s\n", *ins.DisplayName, err.Error())
 					} else {
-						fmt.Printf("\033[1;32m实例 %s 重启成功.\033[0m\n", *ins.DisplayName)
+						fmt.Printf(cGreen + "实例 %s 重启成功." + cReset + "\n", *ins.DisplayName)
 					}
 				}
 			} else {
@@ -419,15 +454,14 @@ func listInstances() {
 			return
 		case "d":
 			fmt.Printf("确定终止全部实例？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				for _, ins := range instances {
 					err := terminateInstance(ins.Id)
 					if err != nil {
-						fmt.Printf("\033[1;31m实例 %s 终止失败.\033[0m %s\n", *ins.DisplayName, err.Error())
+						fmt.Printf(cRed + "实例 %s 终止失败." + cReset + " %s\n", *ins.DisplayName, err.Error())
 					} else {
-						fmt.Printf("\033[1;32m实例 %s 终止成功.\033[0m\n", *ins.DisplayName)
+						fmt.Printf(cGreen + "实例 %s 终止成功." + cReset + "\n", *ins.DisplayName)
 					}
 				}
 			} else {
@@ -443,7 +477,7 @@ func listInstances() {
 		} else {
 			input = ""
 			index = 0
-			fmt.Printf("\033[1;31m错误! 请输入正确的序号\033[0m\n")
+			fmt.Printf(cRed + "错误! 请输入正确的序号" + cReset + "\n")
 		}
 	}
 	instanceDetails(instances[index-1].Id)
@@ -454,15 +488,15 @@ func instanceDetails(instanceId *string) {
 		fmt.Println("正在获取实例详细信息...")
 		instance, err := getInstance(instanceId)
 		if err != nil {
-			fmt.Printf("\033[1;31m获取实例详细信息失败, 回车返回上一级菜单.\033[0m")
-			fmt.Scanln()
+			fmt.Printf(cRed + "获取实例详细信息失败, 回车返回上一级菜单." + cReset)
+			readLine()
 			listInstances()
 			return
 		}
 		vnics, err := getInstanceVnics(instanceId)
 		if err != nil {
-			fmt.Printf("\033[1;31m获取实例VNIC失败, 回车返回上一级菜单.\033[0m")
-			fmt.Scanln()
+			fmt.Printf(cRed + "获取实例VNIC失败, 回车返回上一级菜单." + cReset)
+			readLine()
 			listInstances()
 			return
 		}
@@ -479,10 +513,10 @@ func instanceDetails(instanceId *string) {
 			strPublicIps = strings.Join(publicIps, ",")
 		}
 
-		fmt.Printf("\n\033[1;32m实例详细信息\033[0m \n(当前账号: %s)\n\n", oracleSection.Name())
-		fmt.Println("--------------------")
-		fmt.Printf("名称: %s\n", *instance.DisplayName)
-		fmt.Printf("状态: %s\n", getInstanceState(instance.LifecycleState))
+		fmt.Printf("\n%s实例详细信息%s\n(当前账号: %s)\n\n", cGreen, cReset, oracleSection.Name())
+		fmt.Println("----------------------------------------")
+		fmt.Printf("名称: %s\n", ptrStr(instance.DisplayName))
+		fmt.Printf("状态: %s\n", strings.TrimSpace(getInstanceState(instance.LifecycleState)))
 		var privateIps = make([]string, 0)
 		for _, vnic := range vnics {
 			if vnic.PrivateIp != nil && *vnic.PrivateIp != "" {
@@ -491,82 +525,86 @@ func instanceDetails(instanceId *string) {
 		}
 		fmt.Printf("公共IP(主): %s\n", strPublicIps)
 		fmt.Printf("内网IP(主): %s\n", strings.Join(privateIps, ","))
-		fmt.Printf("可用性域: %s\n", *instance.AvailabilityDomain)
-		fmt.Printf("配置: %s\n", *instance.Shape)
-		fmt.Printf("OCPU计数: %g\n", *instance.ShapeConfig.Ocpus)
-		fmt.Printf("网络带宽(Gbps): %g\n", *instance.ShapeConfig.NetworkingBandwidthInGbps)
-		fmt.Printf("内存(GB): %g\n\n", *instance.ShapeConfig.MemoryInGBs)
-		fmt.Printf("Oracle Cloud Agent 插件配置情况\n")
-		fmt.Printf("监控插件已禁用？: %t\n", *instance.AgentConfig.IsMonitoringDisabled)
-		fmt.Printf("管理插件已禁用？: %t\n", *instance.AgentConfig.IsManagementDisabled)
-		fmt.Printf("所有插件均已禁用？: %t\n", *instance.AgentConfig.AreAllPluginsDisabled)
-		for _, value := range instance.AgentConfig.PluginsConfig {
-			fmt.Printf("%s: %s\n", *value.Name, value.DesiredState)
+		fmt.Printf("可用性域: %s\n", ptrStr(instance.AvailabilityDomain))
+		fmt.Printf("配置: %s\n", ptrStr(instance.Shape))
+		if instance.ShapeConfig != nil {
+			fmt.Printf("OCPU计数: %s\n", ptrFloat32(instance.ShapeConfig.Ocpus))
+			fmt.Printf("网络带宽(Gbps): %s\n", ptrFloat32(instance.ShapeConfig.NetworkingBandwidthInGbps))
+			fmt.Printf("内存(GB): %s\n\n", ptrFloat32(instance.ShapeConfig.MemoryInGBs))
+		} else {
+			fmt.Println()
 		}
-		fmt.Println("--------------------")
-		fmt.Printf("\n\033[1;32m1: %s   2: %s   3: %s   4: %s   5: %s\033[0m\n", "启动", "停止", "重启", "终止", "更换公共IP")
-		fmt.Printf("\033[1;32m6: %s   7: %s   8: %s   9: %s\033[0m\n", "升级/降级", "修改名称", "Oracle Cloud Agent 插件配置", "管理附加IPv4(多IP)")
-		var input string
-		var num int
+		if instance.AgentConfig != nil {
+			fmt.Println("Oracle Cloud Agent 插件配置情况")
+			fmt.Printf("监控插件已禁用?: %s\n", ptrBool(instance.AgentConfig.IsMonitoringDisabled))
+			fmt.Printf("管理插件已禁用?: %s\n", ptrBool(instance.AgentConfig.IsManagementDisabled))
+			fmt.Printf("所有插件均已禁用?: %s\n", ptrBool(instance.AgentConfig.AreAllPluginsDisabled))
+			for _, value := range instance.AgentConfig.PluginsConfig {
+				fmt.Printf("  %s: %s\n", ptrStr(value.Name), value.DesiredState)
+			}
+		}
+		fmt.Println("----------------------------------------")
+		fmt.Printf("\n%s1: 启动   2: 停止   3: 重启   4: 终止   5: 换主公网IP%s\n", cGreen, cReset)
+		fmt.Printf("%s6: 升降配 7: 改名   8: Agent插件配置%s\n", cGreen, cReset)
+		fmt.Printf("%s9: 管理附加IPv4(多IP)   10: 免SSH远程执行命令%s\n", cGreen, cReset)
+		fmt.Printf("%s0: 返回实例列表%s\n", cGreen, cReset)
 		fmt.Print("\n请输入需要执行操作的序号: ")
-		fmt.Scanln(&input)
-		num, _ = strconv.Atoi(input)
+		input := readLine()
+		num, _ := strconv.Atoi(input)
 		switch num {
 		case 1:
 			_, err := instanceAction(instance.Id, core.InstanceActionActionStart)
 			if err != nil {
-				fmt.Printf("\033[1;31m启动实例失败.\033[0m %s\n", err.Error())
+				fmt.Printf(cRed + "启动实例失败." + cReset + " %s\n", err.Error())
 			} else {
-				fmt.Printf("\033[1;32m正在启动实例, 请稍后查看实例状态\033[0m\n")
+				fmt.Printf(cGreen + "正在启动实例, 请稍后查看实例状态" + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
 		case 2:
 			_, err := instanceAction(instance.Id, core.InstanceActionActionSoftstop)
 			if err != nil {
-				fmt.Printf("\033[1;31m停止实例失败.\033[0m %s\n", err.Error())
+				fmt.Printf(cRed + "停止实例失败." + cReset + " %s\n", err.Error())
 			} else {
-				fmt.Printf("\033[1;32m正在停止实例, 请稍后查看实例状态\033[0m\n")
+				fmt.Printf(cGreen + "正在停止实例, 请稍后查看实例状态" + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
 		case 3:
 			_, err := instanceAction(instance.Id, core.InstanceActionActionSoftreset)
 			if err != nil {
-				fmt.Printf("\033[1;31m重启实例失败.\033[0m %s\n", err.Error())
+				fmt.Printf(cRed + "重启实例失败." + cReset + " %s\n", err.Error())
 			} else {
-				fmt.Printf("\033[1;32m正在重启实例, 请稍后查看实例状态\033[0m\n")
+				fmt.Printf(cGreen + "正在重启实例, 请稍后查看实例状态" + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
 		case 4:
 			fmt.Printf("确定终止实例？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				err := terminateInstance(instance.Id)
 				if err != nil {
-					fmt.Printf("\033[1;31m终止实例失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "终止实例失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m正在终止实例, 请稍后查看实例状态\033[0m\n")
+					fmt.Printf(cGreen + "正在终止实例, 请稍后查看实例状态" + cReset + "\n")
 				}
 				time.Sleep(1 * time.Second)
 			}
 
 		case 5:
 			if len(vnics) == 0 {
-				fmt.Printf("\033[1;31m实例已终止或获取实例VNIC失败，请稍后重试.\033[0m\n")
+				fmt.Printf(cRed + "实例已终止或获取实例VNIC失败，请稍后重试." + cReset + "\n")
 				break
 			}
 			fmt.Printf("将删除当前公共IP并创建一个新的公共IP。确定更换实例公共IP？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				publicIp, err := changePublicIp(vnics)
 				if err != nil {
-					fmt.Printf("\033[1;31m更换实例公共IP失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "更换实例公共IP失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m更换实例公共IP成功, 实例公共IP: \033[0m%s\n", *publicIp.IpAddress)
+					fmt.Printf(cGreen + "更换实例公共IP成功, 实例公共IP: " + cReset + "%s\n", *publicIp.IpAddress)
 				}
 				time.Sleep(1 * time.Second)
 			}
@@ -576,68 +614,74 @@ func instanceDetails(instanceId *string) {
 			var input string
 			var ocpus float32
 			var memoryInGBs float32
-			fmt.Scanln(&input)
+			input = readLine()
 			value, _ := strconv.ParseFloat(input, 32)
 			ocpus = float32(value)
 			input = ""
 			fmt.Printf("升级/降级实例, 请输入内存大小: ")
-			fmt.Scanln(&input)
+			input = readLine()
 			value, _ = strconv.ParseFloat(input, 32)
 			memoryInGBs = float32(value)
 			fmt.Println("正在升级/降级实例...")
 			_, err := updateInstance(instance.Id, nil, &ocpus, &memoryInGBs, nil, nil)
 			if err != nil {
-				fmt.Printf("\033[1;31m升级/降级实例失败.\033[0m %s\n", err.Error())
+				fmt.Printf(cRed + "升级/降级实例失败." + cReset + " %s\n", err.Error())
 			} else {
-				fmt.Printf("\033[1;32m升级/降级实例成功.\033[0m\n")
+				fmt.Printf(cGreen + "升级/降级实例成功." + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
 		case 7:
 			fmt.Printf("请为实例输入一个新的名称: ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			fmt.Println("正在修改实例名称...")
 			_, err := updateInstance(instance.Id, &input, nil, nil, nil, nil)
 			if err != nil {
-				fmt.Printf("\033[1;31m修改实例名称失败.\033[0m %s\n", err.Error())
+				fmt.Printf(cRed + "修改实例名称失败." + cReset + " %s\n", err.Error())
 			} else {
-				fmt.Printf("\033[1;32m修改实例名称成功.\033[0m\n")
+				fmt.Printf(cGreen + "修改实例名称成功." + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
 		case 8:
+			if instance.AgentConfig == nil {
+				fmt.Printf("%s当前实例未返回 Agent 插件配置.%s\n", cRed, cReset)
+				time.Sleep(1 * time.Second)
+				break
+			}
 			fmt.Printf("Oracle Cloud Agent 插件配置, 请输入 (1: 启用管理和监控插件; 2: 禁用管理和监控插件): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if input == "1" {
 				disable := false
 				_, err := updateInstance(instance.Id, nil, nil, nil, instance.AgentConfig.PluginsConfig, &disable)
 				if err != nil {
-					fmt.Printf("\033[1;31m启用管理和监控插件失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "启用管理和监控插件失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m启用管理和监控插件成功.\033[0m\n")
+					fmt.Printf(cGreen + "启用管理和监控插件成功." + cReset + "\n")
 				}
 			} else if input == "2" {
 				disable := true
 				_, err := updateInstance(instance.Id, nil, nil, nil, instance.AgentConfig.PluginsConfig, &disable)
 				if err != nil {
-					fmt.Printf("\033[1;31m禁用管理和监控插件失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "禁用管理和监控插件失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m禁用管理和监控插件成功.\033[0m\n")
+					fmt.Printf(cGreen + "禁用管理和监控插件成功." + cReset + "\n")
 				}
 			} else {
-				fmt.Printf("\033[1;31m输入错误.\033[0m\n")
+				fmt.Printf(cRed + "输入错误." + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
 		case 9:
 			if len(vnics) == 0 {
-				fmt.Printf("\033[1;31m实例已终止或获取实例VNIC失败，请稍后重试.\033[0m\n")
+				fmt.Printf("%s实例已终止或获取实例VNIC失败，请稍后重试.%s\n", cRed, cReset)
 				time.Sleep(1 * time.Second)
 				break
 			}
 			manageSecondaryIps(instance, vnics)
+
+		case 10:
+			manageRunCommand(instance)
 
 		default:
 			listInstances()
@@ -648,6 +692,7 @@ func instanceDetails(instanceId *string) {
 
 func listBootVolumes() {
 	var bootVolumes []core.BootVolume
+	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, ad := range availabilityDomains {
 		wg.Add(1)
@@ -657,13 +702,15 @@ func listBootVolumes() {
 			if err != nil {
 				printlnErr("获取引导卷失败", err.Error())
 			} else {
+				mu.Lock()
 				bootVolumes = append(bootVolumes, volumes...)
+				mu.Unlock()
 			}
 		}(ad.Name)
 	}
 	wg.Wait()
 
-	fmt.Printf("\n\033[1;32m引导卷\033[0m \n(当前账号: %s)\n\n", oracleSection.Name())
+	fmt.Printf("\n" + cGreen + "引导卷" + cReset + " \n(当前账号: %s)\n\n", oracleSection.Name())
 	w := new(tabwriter.Writer)
 	w.Init(os.Stdout, 4, 8, 1, '\t', 0)
 	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t\n", "序号", "名称", "状态　　", "大小(GB)")
@@ -676,8 +723,8 @@ func listBootVolumes() {
 	var index int
 	for {
 		fmt.Print("请输入序号查看引导卷详细信息: ")
-		_, err := fmt.Scanln(&input)
-		if err != nil {
+		input = readLine()
+		if input == "" {
 			showMainMenu()
 			return
 		}
@@ -687,7 +734,7 @@ func listBootVolumes() {
 		} else {
 			input = ""
 			index = 0
-			fmt.Printf("\033[1;31m错误! 请输入正确的序号\033[0m\n")
+			fmt.Printf(cRed + "错误! 请输入正确的序号" + cReset + "\n")
 		}
 	}
 	bootvolumeDetails(bootVolumes[index-1].Id)
@@ -698,8 +745,8 @@ func bootvolumeDetails(bootVolumeId *string) {
 		fmt.Println("正在获取引导卷详细信息...")
 		bootVolume, err := getBootVolume(bootVolumeId)
 		if err != nil {
-			fmt.Printf("\033[1;31m获取引导卷详细信息失败, 回车返回上一级菜单.\033[0m")
-			fmt.Scanln()
+			fmt.Printf(cRed + "获取引导卷详细信息失败, 回车返回上一级菜单." + cReset)
+			readLine()
 			listBootVolumes()
 			return
 		}
@@ -729,7 +776,7 @@ func bootvolumeDetails(bootVolumeId *string) {
 			performance = fmt.Sprintf("UHP (VPU:%d)", *bootVolume.VpusPerGB)
 		}
 
-		fmt.Printf("\n\033[1;32m引导卷详细信息\033[0m \n(当前账号: %s)\n\n", oracleSection.Name())
+		fmt.Printf("\n" + cGreen + "引导卷详细信息" + cReset + " \n(当前账号: %s)\n\n", oracleSection.Name())
 		fmt.Println("--------------------")
 		fmt.Printf("名称: %s\n", *bootVolume.DisplayName)
 		fmt.Printf("状态: %s\n", getBootVolumeState(bootVolume.LifecycleState))
@@ -738,33 +785,32 @@ func bootvolumeDetails(bootVolumeId *string) {
 		fmt.Printf("性能: %s\n", performance)
 		fmt.Printf("附加的实例: %s\n", strings.Join(attachIns, ","))
 		fmt.Println("--------------------")
-		fmt.Printf("\n\033[1;32m1: %s   2: %s   3: %s   4: %s\033[0m\n", "修改性能", "修改大小", "分离引导卷", "终止引导卷")
+		fmt.Printf("\n" + cGreen + "1: %s   2: %s   3: %s   4: %s" + cReset + "\n", "修改性能", "修改大小", "分离引导卷", "终止引导卷")
 		var input string
 		var num int
 		fmt.Print("\n请输入需要执行操作的序号: ")
-		fmt.Scanln(&input)
+		input = readLine()
 		num, _ = strconv.Atoi(input)
 		switch num {
 		case 1:
 			fmt.Printf("修改引导卷性能, 请输入 (1: 均衡; 2: 性能较高): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if input == "1" {
 				_, err := updateBootVolume(bootVolume.Id, nil, common.Int64(10))
 				if err != nil {
-					fmt.Printf("\033[1;31m修改引导卷性能失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "修改引导卷性能失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m修改引导卷性能成功, 请稍后查看引导卷状态\033[0m\n")
+					fmt.Printf(cGreen + "修改引导卷性能成功, 请稍后查看引导卷状态" + cReset + "\n")
 				}
 			} else if input == "2" {
 				_, err := updateBootVolume(bootVolume.Id, nil, common.Int64(20))
 				if err != nil {
-					fmt.Printf("\033[1;31m修改引导卷性能失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "修改引导卷性能失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m修改引导卷性能成功, 请稍后查看引导卷信息\033[0m\n")
+					fmt.Printf(cGreen + "修改引导卷性能成功, 请稍后查看引导卷信息" + cReset + "\n")
 				}
 			} else {
-				fmt.Printf("\033[1;31m输入错误.\033[0m\n")
+				fmt.Printf(cRed + "输入错误." + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
@@ -772,31 +818,30 @@ func bootvolumeDetails(bootVolumeId *string) {
 			fmt.Printf("修改引导卷大小, 请输入 (例如修改为50GB, 输入50): ")
 			var input string
 			var sizeInGBs int64
-			fmt.Scanln(&input)
+			input = readLine()
 			sizeInGBs, _ = strconv.ParseInt(input, 10, 64)
 			if sizeInGBs > 0 {
 				_, err := updateBootVolume(bootVolume.Id, &sizeInGBs, nil)
 				if err != nil {
-					fmt.Printf("\033[1;31m修改引导卷大小失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "修改引导卷大小失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m修改引导卷大小成功, 请稍后查看引导卷信息\033[0m\n")
+					fmt.Printf(cGreen + "修改引导卷大小成功, 请稍后查看引导卷信息" + cReset + "\n")
 				}
 			} else {
-				fmt.Printf("\033[1;31m输入错误.\033[0m\n")
+				fmt.Printf(cRed + "输入错误." + cReset + "\n")
 			}
 			time.Sleep(1 * time.Second)
 
 		case 3:
 			fmt.Printf("确定分离引导卷？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				for _, attachment := range attachments {
 					_, err := detachBootVolume(attachment.Id)
 					if err != nil {
-						fmt.Printf("\033[1;31m分离引导卷失败.\033[0m %s\n", err.Error())
+						fmt.Printf(cRed + "分离引导卷失败." + cReset + " %s\n", err.Error())
 					} else {
-						fmt.Printf("\033[1;32m分离引导卷成功, 请稍后查看引导卷信息\033[0m\n")
+						fmt.Printf(cGreen + "分离引导卷成功, 请稍后查看引导卷信息" + cReset + "\n")
 					}
 				}
 			}
@@ -804,14 +849,13 @@ func bootvolumeDetails(bootVolumeId *string) {
 
 		case 4:
 			fmt.Printf("确定终止引导卷？(输入 y 并回车): ")
-			var input string
-			fmt.Scanln(&input)
+			input := readLine()
 			if strings.EqualFold(input, "y") {
 				_, err := deleteBootVolume(bootVolume.Id)
 				if err != nil {
-					fmt.Printf("\033[1;31m终止引导卷失败.\033[0m %s\n", err.Error())
+					fmt.Printf(cRed + "终止引导卷失败." + cReset + " %s\n", err.Error())
 				} else {
-					fmt.Printf("\033[1;32m终止引导卷成功, 请稍后查看引导卷信息\033[0m\n")
+					fmt.Printf(cGreen + "终止引导卷成功, 请稍后查看引导卷信息" + cReset + "\n")
 				}
 
 			}
@@ -829,14 +873,14 @@ func listLaunchInstanceTemplates() {
 	instanceSections = append(instanceSections, instanceBaseSection.ChildSections()...)
 	instanceSections = append(instanceSections, oracleSection.ChildSections()...)
 	if len(instanceSections) == 0 {
-		fmt.Printf("\033[1;31m未找到实例模版, 回车返回上一级菜单.\033[0m")
-		fmt.Scanln()
+		fmt.Printf(cRed + "未找到实例模版, 回车返回上一级菜单." + cReset)
+		readLine()
 		showMainMenu()
 		return
 	}
 
 	for {
-		fmt.Printf("\n\033[1;32m选择对应的实例模版开始创建实例\033[0m \n(当前账号: %s)\n\n", oracleSectionName)
+		fmt.Printf("\n" + cGreen + "选择对应的实例模版开始创建实例" + cReset + " \n(当前账号: %s)\n\n", oracleSectionName)
 		w := new(tabwriter.Writer)
 		w.Init(os.Stdout, 4, 8, 1, '\t', 0)
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t\n", "序号", "配置", "CPU个数", "内存(GB)")
@@ -857,8 +901,8 @@ func listLaunchInstanceTemplates() {
 		var index int
 		for {
 			fmt.Print("请输入需要创建的实例的序号: ")
-			_, err := fmt.Scanln(&input)
-			if err != nil {
+			input = readLine()
+			if input == "" {
 				showMainMenu()
 				return
 			}
@@ -868,7 +912,7 @@ func listLaunchInstanceTemplates() {
 			} else {
 				input = ""
 				index = 0
-				fmt.Printf("\033[1;31m错误! 请输入正确的序号\033[0m\n")
+				fmt.Printf(cRed + "错误! 请输入正确的序号" + cReset + "\n")
 			}
 		}
 
@@ -914,7 +958,7 @@ func batchLaunchInstances(oracleSec *ini.Section) {
 		return
 	}
 
-	printf("\033[1;36m[%s] 开始创建\033[0m\n", oracleSectionName)
+	printf(cCyan + "[%s] 开始创建" + cReset + "\n", oracleSectionName)
 	var SUM, NUM int32 = 0, 0
 	sendMessage(fmt.Sprintf("[%s]", oracleSectionName), "开始创建")
 
@@ -932,7 +976,7 @@ func batchLaunchInstances(oracleSec *ini.Section) {
 		NUM = NUM + num
 
 	}
-	printf("\033[1;36m[%s] 结束创建。创建实例总数: %d, 成功 %d , 失败 %d\033[0m\n", oracleSectionName, SUM, NUM, SUM-NUM)
+	printf(cCyan + "[%s] 结束创建。创建实例总数: %d, 成功 %d , 失败 %d" + cReset + "\n", oracleSectionName, SUM, NUM, SUM-NUM)
 	text := fmt.Sprintf("结束创建。创建实例总数: %d, 成功 %d , 失败 %d", SUM, NUM, SUM-NUM)
 	sendMessage(fmt.Sprintf("[%s]", oracleSectionName), text)
 }
@@ -984,11 +1028,12 @@ func ListInstancesIPs(filePath string, sectionName string) {
 		fmt.Printf("ListVnicAttachments Error: %s\n", err.Error())
 		return
 	}
-	file, err := os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY, os.ModeAppend)
+	file, err := os.OpenFile(filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		fmt.Printf("打开文件失败, Error: %s\n", err.Error())
 		return
 	}
+	defer file.Close()
 	_, err = io.WriteString(file, "["+sectionName+"]\n")
 	if err != nil {
 		fmt.Printf("%s\n", err.Error())
@@ -999,8 +1044,11 @@ func ListInstancesIPs(filePath string, sectionName string) {
 			fmt.Printf("IP地址获取失败, %s\n", err.Error())
 			continue
 		}
-		fmt.Printf("[%s] 实例: %s, IP: %s\n", sectionName, *vnic.DisplayName, *vnic.PublicIp)
-		_, err = io.WriteString(file, "实例: "+*vnic.DisplayName+", IP: "+*vnic.PublicIp+"\n")
+		dName := ptrStr(vnic.DisplayName)
+		privIp := ptrStr(vnic.PrivateIp)
+		pubIp := ptrStr(vnic.PublicIp)
+		fmt.Printf("[%s] 实例: %s, 内网IP: %s, 公网IP: %s\n", sectionName, dName, privIp, pubIp)
+		_, err = io.WriteString(file, "实例: "+dName+", 内网IP: "+privIp+", 公网IP: "+pubIp+"\n")
 		if err != nil {
 			fmt.Printf("写入文件失败, Error: %s\n", err.Error())
 		}
@@ -1140,7 +1188,7 @@ func LaunchInstances(ads []identity.AvailabilityDomain) (sum, num int32) {
 	} else {
 		bootVolumeSize = math.Round(float64(*image.SizeInMBs) / float64(1024))
 	}
-	printf("\033[1;36m[%s] 开始创建 %s 实例, OCPU: %g 内存: %g 引导卷: %g \033[0m\n", oracleSectionName, *shape.Shape, *shape.Ocpus, *shape.MemoryInGBs, bootVolumeSize)
+	printf(cCyan + "[%s] 开始创建 %s 实例, OCPU: %g 内存: %g 引导卷: %g " + cReset + "\n", oracleSectionName, *shape.Shape, *shape.Ocpus, *shape.MemoryInGBs, bootVolumeSize)
 	if EACH {
 		text := fmt.Sprintf("正在尝试创建第 %d 个实例...⏳\n区域: %s\n实例配置: %s\nOCPU计数: %g\n内存(GB): %g\n引导卷(GB): %g\n创建个数: %d", pos+1, oracle.Region, *shape.Shape, *shape.Ocpus, *shape.MemoryInGBs, bootVolumeSize, sum)
 		_, err := sendMessage("", text)
@@ -1171,8 +1219,8 @@ func LaunchInstances(ads []identity.AvailabilityDomain) (sum, num int32) {
 		}
 
 		runTimes++
-		printf("\033[1;36m[%s] 正在尝试创建第 %d 个实例, AD: %s\033[0m\n", oracleSectionName, pos+1, *adName)
-		printf("\033[1;36m[%s] 当前尝试次数: %d \033[0m\n", oracleSectionName, runTimes)
+		printf(cCyan + "[%s] 正在尝试创建第 %d 个实例, AD: %s" + cReset + "\n", oracleSectionName, pos+1, *adName)
+		printf(cCyan + "[%s] 当前尝试次数: %d " + cReset + "\n", oracleSectionName, runTimes)
 		request.AvailabilityDomain = adName
 		createResp, err := computeClient.LaunchInstance(ctx, request)
 
@@ -1183,7 +1231,7 @@ func LaunchInstances(ads []identity.AvailabilityDomain) (sum, num int32) {
 
 			duration := fmtDuration(time.Since(startTime))
 
-			printf("\033[1;32m[%s] 第 %d 个实例抢到了🎉, 正在启动中请稍等...⌛️ \033[0m\n", oracleSectionName, pos+1)
+			printf(cGreen + "[%s] 第 %d 个实例抢到了🎉, 正在启动中请稍等...⌛️ " + cReset + "\n", oracleSectionName, pos+1)
 			var msg Message
 			var msgErr error
 			var text string
@@ -1195,11 +1243,11 @@ func LaunchInstances(ads []identity.AvailabilityDomain) (sum, num int32) {
 			var strIps string
 			ips, err := getInstancePublicIps(createResp.Instance.Id)
 			if err != nil {
-				printf("\033[1;32m[%s] 第 %d 个实例抢到了🎉, 但是启动失败❌ 错误信息: \033[0m%s\n", oracleSectionName, pos+1, err.Error())
+				printf(cGreen + "[%s] 第 %d 个实例抢到了🎉, 但是启动失败❌ 错误信息: " + cReset + "%s\n", oracleSectionName, pos+1, err.Error())
 				text = fmt.Sprintf("第 %d 个实例抢到了🎉, 但是启动失败❌实例已被终止😔\n区域: %s\n实例名称: %s\n可用性域:%s\n实例配置: %s\nOCPU计数: %g\n内存(GB): %g\n引导卷(GB): %g\n创建个数: %d\n尝试次数: %d\n耗时: %s", pos+1, oracle.Region, *createResp.Instance.DisplayName, *createResp.Instance.AvailabilityDomain, *shape.Shape, *shape.Ocpus, *shape.MemoryInGBs, bootVolumeSize, sum, runTimes, duration)
 			} else {
 				strIps = strings.Join(ips, ",")
-				printf("\033[1;32m[%s] 第 %d 个实例抢到了🎉, 启动成功✅. 实例名称: %s, 公共IP: %s\033[0m\n", oracleSectionName, pos+1, *createResp.Instance.DisplayName, strIps)
+				printf(cGreen + "[%s] 第 %d 个实例抢到了🎉, 启动成功✅. 实例名称: %s, 公共IP: %s" + cReset + "\n", oracleSectionName, pos+1, *createResp.Instance.DisplayName, strIps)
 				text = fmt.Sprintf("第 %d 个实例抢到了🎉, 启动成功✅\n区域: %s\n实例名称: %s\n公共IP: %s\n可用性域:%s\n实例配置: %s\nOCPU计数: %g\n内存(GB): %g\n引导卷(GB): %g\n创建个数: %d\n尝试次数: %d\n耗时: %s", pos+1, oracle.Region, *createResp.Instance.DisplayName, strIps, *createResp.Instance.AvailabilityDomain, *shape.Shape, *shape.Ocpus, *shape.MemoryInGBs, bootVolumeSize, sum, runTimes, duration)
 			}
 			if EACH {
@@ -1229,16 +1277,16 @@ func LaunchInstances(ads []identity.AvailabilityDomain) (sum, num int32) {
 
 			// API Errors: https://docs.cloud.oracle.com/Content/API/References/apierrors.htm
 
-			if isServErr && (400 <= servErr.GetHTTPStatusCode() && servErr.GetHTTPStatusCode() <= 405) ||
+			if isServErr && ((400 <= servErr.GetHTTPStatusCode() && servErr.GetHTTPStatusCode() <= 405) ||
 				(servErr.GetHTTPStatusCode() == 409 && !strings.EqualFold(servErr.GetCode(), "IncorrectState")) ||
 				servErr.GetHTTPStatusCode() == 412 || servErr.GetHTTPStatusCode() == 413 || servErr.GetHTTPStatusCode() == 422 ||
-				servErr.GetHTTPStatusCode() == 431 || servErr.GetHTTPStatusCode() == 501 {
+				servErr.GetHTTPStatusCode() == 431 || servErr.GetHTTPStatusCode() == 501) {
 				// 不可重试
 				if isServErr {
 					errInfo = servErr.GetMessage()
 				}
 				duration := fmtDuration(time.Since(startTime))
-				printf("\033[1;31m[%s] 第 %d 个实例创建失败了❌, 错误信息: \033[0m%s\n", oracleSectionName, pos+1, errInfo)
+				printf(cRed + "[%s] 第 %d 个实例创建失败了❌, 错误信息: " + cReset + "%s\n", oracleSectionName, pos+1, errInfo)
 				if EACH {
 					text := fmt.Sprintf("第 %d 个实例创建失败了❌\n错误信息: %s\n区域: %s\n可用性域: %s\n实例配置: %s\nOCPU计数: %g\n内存(GB): %g\n引导卷(GB): %g\n创建个数: %d\n尝试次数: %d\n耗时:%s", pos+1, errInfo, oracle.Region, *adName, *shape.Shape, *shape.Ocpus, *shape.MemoryInGBs, bootVolumeSize, sum, runTimes, duration)
 					sendMessage("", text)
@@ -1254,7 +1302,7 @@ func LaunchInstances(ads []identity.AvailabilityDomain) (sum, num int32) {
 				if isServErr {
 					errInfo = servErr.GetMessage()
 				}
-				printf("\033[1;31m[%s] 创建失败, Error: \033[0m%s\n", oracleSectionName, errInfo)
+				printf(cRed + "[%s] 创建失败, Error: " + cReset + "%s\n", oracleSectionName, errInfo)
 
 				SKIP_RETRY = false
 				if AD_NOT_FIXED && !EACH_AD {
@@ -2108,11 +2156,10 @@ func instanceAction(instanceId *string, action core.InstanceActionActionEnum) (i
 }
 
 func changePublicIp(vnics []core.Vnic) (publicIp core.PublicIp, err error) {
-	var vnic core.Vnic
-	for _, v := range vnics {
-		if *v.IsPrimary {
-			vnic = v
-		}
+	vnic, err := getPrimaryVnic(vnics)
+	if err != nil {
+		printlnErr("获取主VNIC失败", err.Error())
+		return
 	}
 	fmt.Println("正在获取私有IP...")
 	var privateIps []core.PrivateIp
@@ -2123,22 +2170,28 @@ func changePublicIp(vnics []core.Vnic) (publicIp core.PublicIp, err error) {
 	}
 	var privateIp core.PrivateIp
 	for _, p := range privateIps {
-		if *p.IsPrimary {
+		if p.IsPrimary != nil && *p.IsPrimary {
 			privateIp = p
+			break
 		}
+	}
+	if privateIp.Id == nil {
+		err = errors.New("未找到主私有IP")
+		return
 	}
 
 	fmt.Println("正在获取公共IP OCID...")
-	publicIp, err = getPublicIp(privateIp.Id)
+	publicIp, err = getPublicIpNoRetry(privateIp.Id)
 	if err != nil {
-		printlnErr("获取公共IP OCID 失败", err.Error())
+		printlnErr("未查到原有公共IP（跳过删除，直接尝试分配新IP）", err.Error())
+	} else if publicIp.Id != nil {
+		fmt.Println("正在删除公共IP...")
+		_, err = deletePublicIp(publicIp.Id)
+		if err != nil {
+			printlnErr("删除公共IP 失败", err.Error())
+		}
+		time.Sleep(3 * time.Second)
 	}
-	fmt.Println("正在删除公共IP...")
-	_, err = deletePublicIp(publicIp.Id)
-	if err != nil {
-		printlnErr("删除公共IP 失败", err.Error())
-	}
-	time.Sleep(3 * time.Second)
 	fmt.Println("正在创建公共IP...")
 	publicIp, err = createPublicIp(privateIp.Id)
 	return
@@ -2323,7 +2376,7 @@ func printNetplanCommands(privIps []string) {
 	if len(privIps) == 0 {
 		return
 	}
-	fmt.Printf("\n\033[1;36m=== 服务器端 Netplan 一键绑定命令（复制到 SSH 执行）===\033[0m\n")
+	fmt.Printf("\n" + cCyan + "=== 服务器端 Netplan 一键绑定命令（复制到 SSH 执行）===" + cReset + "\n")
 	fmt.Println(`IFACE=$(ip -4 -o addr show | awk '/inet 10\.0\./{print $2; exit}')`)
 	fmt.Println(`MASK=$(ip -4 -o addr show | awk '/inet 10\.0\./{split($4,a,"/"); print a[2]; exit}')`)
 	fmt.Println(`if [ ! -f /etc/netplan/60-secondary-ips.yaml ]; then printf "network:\n  version: 2\n  ethernets:\n    %s:\n      dhcp4: true\n      addresses:\n" "$IFACE" | sudo tee /etc/netplan/60-secondary-ips.yaml > /dev/null; fi`)
@@ -2334,7 +2387,7 @@ func printNetplanCommands(privIps []string) {
 	fmt.Println("sudo cat /etc/netplan/60-secondary-ips.yaml")
 	fmt.Println("sudo netplan try")
 
-	fmt.Printf("\n\033[1;36m=== 出口公网IP验证命令 ===\033[0m\n")
+	fmt.Printf("\n" + cCyan + "=== 出口公网IP验证命令 ===" + cReset + "\n")
 	fmt.Printf("for ip in %s; do\n", strings.Join(privIps, " "))
 	fmt.Println(`  printf "%-15s -> %s\n" "$ip" "$(curl -s --interface "$ip" --max-time 3 https://api.ipify.org || echo '无法出网')"`)
 	fmt.Println("done")
@@ -2360,18 +2413,15 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 		if err != nil {
 			printlnErr("获取IPv4列表失败", err.Error())
 			fmt.Print("按回车键返回...")
-			var pause string
-			fmt.Scanln(&pause)
+			readLine()
 			return
 		}
 
 		primaryCount := 0
 		secondaryCount := 0
-		fmt.Printf("\n\033[1;32m实例附加 IPv4 管理\033[0m\n(当前账号: %s | 实例: %s)\n\n", oracleSection.Name(), *ins.DisplayName)
+		fmt.Printf("\n" + cGreen + "实例附加 IPv4 管理" + cReset + "\n(当前账号: %s | 实例: %s)\n\n", oracleSection.Name(), *ins.DisplayName)
 		fmt.Println("------------------------------------------------------------")
-		w := new(tabwriter.Writer)
-		w.Init(os.Stdout, 4, 8, 2, ' ', 0)
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", "序号", "类型", "内网IP", "公网IP", "公网类型")
+		fmt.Printf("%s  %s  %s  %s  %s\n", padRight("序号", 4), padRight("类型", 6), padRight("内网IP", 16), padRight("公网IP", 16), "公网类型")
 		for i, item := range pairs {
 			ipType := "附加IP"
 			if item.PrivateIp.IsPrimary != nil && *item.PrivateIp.IsPrimary {
@@ -2380,48 +2430,42 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 			} else {
 				secondaryCount++
 			}
-			privAddr := "-"
-			if item.PrivateIp.IpAddress != nil {
-				privAddr = *item.PrivateIp.IpAddress
-			}
+			privAddr := ptrStr(item.PrivateIp.IpAddress)
 			pubAddr := "未绑定"
 			pubLifetime := "-"
 			if item.HasPublic && item.PublicIp.IpAddress != nil {
 				pubAddr = *item.PublicIp.IpAddress
 				pubLifetime = string(item.PublicIp.Lifetime)
 			}
-			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\n", i+1, ipType, privAddr, pubAddr, pubLifetime)
+			fmt.Printf("%s  %s  %s  %s  %s\n", padRight(strconv.Itoa(i+1), 4), padRight(ipType, 6), padRight(privAddr, 16), padRight(pubAddr, 16), pubLifetime)
 		}
-		w.Flush()
 		fmt.Println("------------------------------------------------------------")
 		fmt.Printf("共 %d 个 IPv4（主IP: %d, 附加IP: %d）\n", len(pairs), primaryCount, secondaryCount)
-		fmt.Printf("\n\033[1;32m1: %s   2: %s   3: %s   0: %s\033[0m\n", "添加附加IPv4(自动绑定预留公网IP)", "删除指定附加IPv4", "生成全部附加IP的Netplan命令", "返回实例详情")
+		fmt.Printf("\n%s1: 添加附加IPv4(绑预留IP)   2: 删除指定附加IPv4%s\n", cGreen, cReset)
+		fmt.Printf("%s3: 生成Netplan绑定命令      4: 云助手一键应用Netplan   0: 返回%s\n", cGreen, cReset)
 
-		var input string
 		fmt.Print("\n请输入需要执行操作的序号: ")
-		_, scanErr := fmt.Scanln(&input)
-		if scanErr != nil || input == "" || input == "0" {
+		input := readLine()
+		if input == "" || input == "0" {
 			return
 		}
 
 		switch input {
 		case "1":
 			fmt.Print("请输入要新增的附加IP数量 (建议1~2, 单次上限10, 直接回车取消): ")
-			var countStr string
-			_, err := fmt.Scanln(&countStr)
-			if err != nil || countStr == "" {
+			countStr := readLine()
+			if countStr == "" {
 				continue
 			}
 			count, convErr := strconv.Atoi(countStr)
 			if convErr != nil || count < 1 || count > 10 {
-				fmt.Printf("\033[1;31m输入错误！请输入 1~10 之间的整数。\033[0m\n")
+				fmt.Printf(cRed + "输入错误！请输入 1~10 之间的整数。" + cReset + "\n")
 				time.Sleep(1 * time.Second)
 				continue
 			}
 
-			fmt.Printf("确定为实例 [%s] 新增 %d 个附加内网IP并一对一绑定预留公网IP？(输入 y 并回车): ", *ins.DisplayName, count)
-			var confirm string
-			fmt.Scanln(&confirm)
+			fmt.Printf("确定为实例 [%s] 新增 %d 个附加内网IP并一对一绑定预留公网IP？(输入 y 并回车): ", ptrStr(ins.DisplayName), count)
+			confirm := readLine()
 			if !strings.EqualFold(confirm, "y") {
 				continue
 			}
@@ -2462,7 +2506,7 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 				if pub.IpAddress != nil {
 					pubAddr = *pub.IpAddress
 				}
-				fmt.Printf("\033[1;32m  -> 绑定成功! 内网IP: %s  <==>  公网IP: %s\033[0m\n", privAddr, pubAddr)
+				fmt.Printf(cGreen + "  -> 绑定成功! 内网IP: %s  <==>  公网IP: %s" + cReset + "\n", privAddr, pubAddr)
 				addedList = append(addedList, addedItem{PrivIp: privAddr, PubIp: pubAddr})
 				addedPrivIps = append(addedPrivIps, privAddr)
 
@@ -2472,7 +2516,7 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 			}
 
 			if len(addedList) > 0 {
-				fmt.Printf("\n\033[1;32m=== 本次新增 IP 对照表（成功 %d/%d 个）===\033[0m\n", len(addedList), count)
+				fmt.Printf("\n" + cGreen + "=== 本次新增 IP 对照表（成功 %d/%d 个）===" + cReset + "\n", len(addedList), count)
 				tw := new(tabwriter.Writer)
 				tw.Init(os.Stdout, 4, 8, 2, ' ', 0)
 				fmt.Fprintf(tw, "%s\t%s\n", "内网IP", "公网IP")
@@ -2481,32 +2525,34 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 				}
 				tw.Flush()
 				printNetplanCommands(addedPrivIps)
+				fmt.Print("\n是否通过免SSH云助手自动写入Netplan并验证出口？(输入 y 执行, 其他键跳过): ")
+				if strings.EqualFold(readLine(), "y") {
+					script := buildNetplanApplyScript(addedPrivIps)
+					executeAndPrintAgentCommand(ins, "netplan-apply", script, 90)
+				}
 			}
-			fmt.Print("\n按回车键刷新 IP 列表...")
-			var pause string
-			fmt.Scanln(&pause)
+			pauseEnter("\n按回车键刷新 IP 列表...")
 
 		case "2":
 			if secondaryCount == 0 {
-				fmt.Printf("\033[1;31m当前实例没有可删除的附加IP。\033[0m\n")
+				fmt.Printf(cRed + "当前实例没有可删除的附加IP。" + cReset + "\n")
 				time.Sleep(1 * time.Second)
 				continue
 			}
 			fmt.Print("请输入要删除的附加IP序号 (只能删类型为\"附加IP\"的条目, 直接回车取消): ")
-			var idxStr string
-			_, err := fmt.Scanln(&idxStr)
-			if err != nil || idxStr == "" {
+			idxStr := readLine()
+			if idxStr == "" {
 				continue
 			}
 			idx, convErr := strconv.Atoi(idxStr)
 			if convErr != nil || idx < 1 || idx > len(pairs) {
-				fmt.Printf("\033[1;31m序号输入错误！\033[0m\n")
+				fmt.Printf(cRed + "序号输入错误！" + cReset + "\n")
 				time.Sleep(1 * time.Second)
 				continue
 			}
 			target := pairs[idx-1]
 			if target.PrivateIp.IsPrimary != nil && *target.PrivateIp.IsPrimary {
-				fmt.Printf("\033[1;31m不允许删除主IP！请选择类型为\"附加IP\"的序号。\033[0m\n")
+				fmt.Printf(cRed + "不允许删除主IP！请选择类型为\"附加IP\"的序号。" + cReset + "\n")
 				time.Sleep(1 * time.Second)
 				continue
 			}
@@ -2521,8 +2567,7 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 			}
 
 			fmt.Printf("确定删除附加内网IP [%s] 及其绑定的预留公网IP [%s]？(输入 y 并回车): ", privAddr, pubAddr)
-			var confirm string
-			fmt.Scanln(&confirm)
+			confirm := readLine()
 			if !strings.EqualFold(confirm, "y") {
 				continue
 			}
@@ -2532,9 +2577,7 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 				_, delPubErr := deletePublicIp(target.PublicIp.Id)
 				if delPubErr != nil {
 					printlnErr("删除预留公网IP失败", delPubErr.Error())
-					fmt.Print("按回车键继续...")
-					var pause string
-					fmt.Scanln(&pause)
+					pauseEnter("按回车键继续...")
 					continue
 				}
 				time.Sleep(1 * time.Second)
@@ -2545,11 +2588,10 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 			if delPrivErr != nil {
 				printlnErr("删除辅助内网IP失败", delPrivErr.Error())
 			} else {
-				fmt.Printf("\033[1;32m删除成功！提示：如需彻底清理，请同步从服务器 /etc/netplan/60-secondary-ips.yaml 移除 %s。\033[0m\n", privAddr)
+				fmt.Printf(cGreen + "删除成功！提示：如需彻底清理，请同步从服务器 /etc/netplan/60-secondary-ips.yaml 移除 %s。" + cReset + "\n", privAddr)
 			}
 			fmt.Print("按回车键刷新 IP 列表...")
-			var pause string
-			fmt.Scanln(&pause)
+			readLine()
 
 		case "3":
 			var secIps []string
@@ -2559,17 +2601,34 @@ func manageSecondaryIps(ins core.Instance, vnics []core.Vnic) {
 				}
 			}
 			if len(secIps) == 0 {
-				fmt.Printf("\033[1;31m当前实例暂无附加IP。\033[0m\n")
+				fmt.Printf("%s当前实例暂无附加IP。%s\n", cRed, cReset)
 				time.Sleep(1 * time.Second)
 				continue
 			}
 			printNetplanCommands(secIps)
-			fmt.Print("\n按回车键返回列表...")
-			var pause string
-			fmt.Scanln(&pause)
+			pauseEnter("\n按回车键返回列表...")
+
+		case "4":
+			var secIps []string
+			for _, item := range pairs {
+				if (item.PrivateIp.IsPrimary == nil || !*item.PrivateIp.IsPrimary) && item.PrivateIp.IpAddress != nil {
+					secIps = append(secIps, *item.PrivateIp.IpAddress)
+				}
+			}
+			if len(secIps) == 0 {
+				fmt.Printf("%s当前实例暂无附加IP。%s\n", cRed, cReset)
+				time.Sleep(1 * time.Second)
+				continue
+			}
+			fmt.Printf("即将通过云助手把以下 %d 个附加IP写入 Netplan 并立即生效（不需SSH）: %s\n确定执行? (输入 y 并回车): ", len(secIps), strings.Join(secIps, ", "))
+			if strings.EqualFold(readLine(), "y") {
+				script := buildNetplanApplyScript(secIps)
+				executeAndPrintAgentCommand(ins, "netplan-apply-all", script, 90)
+				pauseEnter("\n按回车键返回列表...")
+			}
 
 		default:
-			fmt.Printf("\033[1;31m输入错误，请重新输入！\033[0m\n")
+			fmt.Printf(cRed + "输入错误，请重新输入！" + cReset + "\n")
 			time.Sleep(1 * time.Second)
 		}
 	}
@@ -2876,7 +2935,7 @@ func printf(format string, a ...interface{}) {
 }
 
 func printlnErr(desc, detail string) {
-	fmt.Printf("\033[1;31mError: %s. %s\033[0m\n", desc, detail)
+	fmt.Printf("%sError: %s. %s%s\n", cRed, desc, detail, cReset)
 }
 
 func getCustomRequestMetadataWithRetryPolicy() common.RequestMetadata {
@@ -2890,6 +2949,9 @@ func getCustomRetryPolicy() *common.RetryPolicy {
 	attempts := uint(3)
 	// retry for all non-200 status code
 	retryOnAllNon200ResponseCodes := func(r common.OCIOperationResponse) bool {
+		if r.Response == nil || r.Response.HTTPResponse() == nil {
+			return true
+		}
 		return !(r.Error == nil && 199 < r.Response.HTTPResponse().StatusCode && r.Response.HTTPResponse().StatusCode < 300)
 	}
 	policy := common.NewRetryPolicyWithOptions(
@@ -2912,5 +2974,1206 @@ func command(cmd string) {
 		} else {
 			fmt.Println(err)
 		}
+	}
+}
+
+
+// ==================== 控制台兼容与通用辅助函数 ====================
+
+// 初始化终端颜色支持（在不支持 ANSI 的 Windows 传统 cmd 中自动关闭转义码）
+func initConsoleColors() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if os.Getenv("WT_SESSION") != "" ||
+		os.Getenv("ANSICON") != "" ||
+		strings.EqualFold(os.Getenv("ConEmuANSI"), "ON") ||
+		os.Getenv("TERM_PROGRAM") != "" ||
+		os.Getenv("TERM") != "" {
+		return
+	}
+	cReset = ""
+	cRed = ""
+	cGreen = ""
+	cYellow = ""
+	cCyan = ""
+}
+
+// 统一读取一行用户输入（自动处理 Windows \r\n、首尾空格与包含空格的命令）
+func readLine() string {
+	if stdinReader == nil {
+		stdinReader = bufio.NewReader(os.Stdin)
+	}
+	line, err := stdinReader.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(line)
+}
+
+func pauseEnter(msg string) {
+	if msg != "" {
+		fmt.Print(msg)
+	}
+	readLine()
+}
+
+func pauseOnWindowsExit() {
+	if runtime.GOOS == "windows" {
+		fmt.Print("\n按回车键退出...")
+		readLine()
+	}
+}
+
+func ptrStr(s *string) string {
+	if s == nil || *s == "" {
+		return "-"
+	}
+	return *s
+}
+
+func ptrFloat32(f *float32) string {
+	if f == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%g", *f)
+}
+
+func ptrBool(b *bool) string {
+	if b == nil {
+		return "-"
+	}
+	return strconv.FormatBool(*b)
+}
+
+// 计算字符串在等宽终端中的显示宽度（中文/全角字符按 2 列计算）
+func strWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		if r > 127 {
+			w += 2
+		} else {
+			w++
+		}
+	}
+	return w
+}
+
+func padRight(s string, width int) string {
+	w := strWidth(s)
+	if w >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-w)
+}
+
+func truncateWidth(s string, maxW int) string {
+	if strWidth(s) <= maxW {
+		return s
+	}
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := 1
+		if r > 127 {
+			rw = 2
+		}
+		if w+rw > maxW-2 {
+			b.WriteString("..")
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	return b.String()
+}
+
+// ==================== 功能 A：安全列表（防火墙端口）一键管理 ====================
+
+func listAllSecurityLists(vcnID *string) ([]core.SecurityList, error) {
+	var all []core.SecurityList
+	var nextPage *string
+	for {
+		req := core.ListSecurityListsRequest{
+			CompartmentId:   common.String(oracle.Tenancy),
+			VcnId:           vcnID,
+			Limit:           common.Int(100),
+			Page:            nextPage,
+			RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+		}
+		resp, err := networkClient.ListSecurityLists(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Items...)
+		if resp.OpcNextPage == nil || len(resp.Items) == 0 {
+			break
+		}
+		nextPage = resp.OpcNextPage
+	}
+	return all, nil
+}
+
+func formatProtocolName(proto string) string {
+	switch strings.ToLower(proto) {
+	case "all":
+		return "ALL"
+	case "6":
+		return "TCP"
+	case "17":
+		return "UDP"
+	case "1":
+		return "ICMP"
+	default:
+		return proto
+	}
+}
+
+func formatIngressPortRange(rule core.IngressSecurityRule) string {
+	proto := ""
+	if rule.Protocol != nil {
+		proto = strings.ToLower(*rule.Protocol)
+	}
+	if proto == "all" {
+		return "全部"
+	}
+	if rule.TcpOptions != nil && rule.TcpOptions.DestinationPortRange != nil {
+		pr := rule.TcpOptions.DestinationPortRange
+		if pr.Min != nil && pr.Max != nil {
+			if *pr.Min == *pr.Max {
+				return strconv.Itoa(*pr.Min)
+			}
+			return fmt.Sprintf("%d-%d", *pr.Min, *pr.Max)
+		}
+	}
+	if rule.UdpOptions != nil && rule.UdpOptions.DestinationPortRange != nil {
+		pr := rule.UdpOptions.DestinationPortRange
+		if pr.Min != nil && pr.Max != nil {
+			if *pr.Min == *pr.Max {
+				return strconv.Itoa(*pr.Min)
+			}
+			return fmt.Sprintf("%d-%d", *pr.Min, *pr.Max)
+		}
+	}
+	if rule.IcmpOptions != nil && rule.IcmpOptions.Type != nil {
+		if rule.IcmpOptions.Code != nil {
+			return fmt.Sprintf("type=%d,code=%d", *rule.IcmpOptions.Type, *rule.IcmpOptions.Code)
+		}
+		return fmt.Sprintf("type=%d", *rule.IcmpOptions.Type)
+	}
+	return "全部"
+}
+
+func parsePortRange(s string) (minP, maxP int, err error) {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "-") {
+		parts := strings.SplitN(s, "-", 2)
+		minP, err = strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			return 0, 0, errors.New("起始端口格式错误")
+		}
+		maxP, err = strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil {
+			return 0, 0, errors.New("结束端口格式错误")
+		}
+	} else {
+		minP, err = strconv.Atoi(s)
+		if err != nil {
+			return 0, 0, errors.New("端口格式错误，请输入如 443 或 10000-20000")
+		}
+		maxP = minP
+	}
+	if minP < 1 || maxP > 65535 || minP > maxP {
+		return 0, 0, errors.New("端口范围必须在 1~65535 且起始端口<=结束端口")
+	}
+	return minP, maxP, nil
+}
+
+func manageSecurityLists() {
+	for {
+		fmt.Println("\n正在获取 VCN 与安全列表...")
+		vcns, err := listVcns(ctx, networkClient)
+		if err != nil {
+			printlnErr("获取 VCN 失败", err.Error())
+			pauseEnter("按回车键返回主菜单...")
+			return
+		}
+		if len(vcns) == 0 {
+			fmt.Printf("%s当前账号在 %s 下没有 VCN。%s\n", cYellow, oracle.Region, cReset)
+			pauseEnter("按回车键返回主菜单...")
+			return
+		}
+
+		type slEntry struct {
+			VcnName string
+			SL      core.SecurityList
+		}
+		var entries []slEntry
+		for _, vcn := range vcns {
+			sls, err := listAllSecurityLists(vcn.Id)
+			if err != nil {
+				printlnErr("获取安全列表失败("+ptrStr(vcn.DisplayName)+")", err.Error())
+				continue
+			}
+			for _, sl := range sls {
+				entries = append(entries, slEntry{VcnName: ptrStr(vcn.DisplayName), SL: sl})
+			}
+		}
+		if len(entries) == 0 {
+			fmt.Printf("%s未找到任何安全列表。%s\n", cYellow, cReset)
+			pauseEnter("按回车键返回主菜单...")
+			return
+		}
+
+		fmt.Printf("\n%s安全列表（防火墙）列表%s\n(当前账号: %s | 区域: %s)\n\n", cGreen, cReset, oracleSection.Name(), oracle.Region)
+		fmt.Printf("%s  %s  %s  %s\n", padRight("序号", 4), padRight("所属VCN", 18), padRight("安全列表名称", 26), "入站规则数")
+		fmt.Println("------------------------------------------------------------------")
+		for i, e := range entries {
+			fmt.Printf("%s  %s  %s  %d\n",
+				padRight(strconv.Itoa(i+1), 4),
+				padRight(truncateWidth(e.VcnName, 18), 18),
+				padRight(truncateWidth(ptrStr(e.SL.DisplayName), 26), 26),
+				len(e.SL.IngressSecurityRules))
+		}
+		fmt.Println("------------------------------------------------------------------")
+		fmt.Print("请输入安全列表序号进入管理 (直接回车返回主菜单): ")
+		in := readLine()
+		if in == "" || in == "0" {
+			return
+		}
+		idx, convErr := strconv.Atoi(in)
+		if convErr != nil || idx < 1 || idx > len(entries) {
+			fmt.Printf("%s序号输入错误。%s\n", cRed, cReset)
+			time.Sleep(1 * time.Second)
+			continue
+		}
+		manageSingleSecurityList(entries[idx-1].SL.Id)
+	}
+}
+
+func manageSingleSecurityList(slId *string) {
+	for {
+		fmt.Println("\n正在读取入站安全规则...")
+		getResp, err := networkClient.GetSecurityList(ctx, core.GetSecurityListRequest{
+			SecurityListId:  slId,
+			RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+		})
+		if err != nil {
+			printlnErr("获取安全列表详情失败", err.Error())
+			pauseEnter("按回车键返回...")
+			return
+		}
+		sl := getResp.SecurityList
+		rules := sl.IngressSecurityRules
+
+		fmt.Printf("\n%s入站规则管理: %s%s\n", cGreen, ptrStr(sl.DisplayName), cReset)
+		fmt.Println("----------------------------------------------------------------------")
+		fmt.Printf("%s  %s  %s  %s  %s\n", padRight("序号", 4), padRight("协议", 5), padRight("源CIDR", 17), padRight("目标端口", 12), "备注")
+		fmt.Println("----------------------------------------------------------------------")
+		for i, r := range rules {
+			fmt.Printf("%s  %s  %s  %s  %s\n",
+				padRight(strconv.Itoa(i+1), 4),
+				padRight(formatProtocolName(ptrStr(r.Protocol)), 5),
+				padRight(ptrStr(r.Source), 17),
+				padRight(formatIngressPortRange(r), 12),
+				truncateWidth(ptrStr(r.Description), 20))
+		}
+		fmt.Println("----------------------------------------------------------------------")
+		fmt.Printf("共 %d 条入站规则\n\n", len(rules))
+		fmt.Printf("%s1: 放行指定端口/端口段(TCP/UDP/ALL)   2: 一键放行全部流量(ALL)%s\n", cGreen, cReset)
+		fmt.Printf("%s3: 删除指定入站规则                   0: 返回列表%s\n", cGreen, cReset)
+		fmt.Print("\n请输入操作序号: ")
+		op := readLine()
+		if op == "" || op == "0" {
+			return
+		}
+
+		switch op {
+		case "1":
+			fmt.Print("请选择协议 (1: TCP, 2: UDP, 3: TCP+UDP, 直接回车取消): ")
+			pChoice := readLine()
+			if pChoice == "" {
+				continue
+			}
+			if pChoice != "1" && pChoice != "2" && pChoice != "3" {
+				fmt.Printf("%s协议选择错误。%s\n", cRed, cReset)
+				continue
+			}
+			fmt.Print("请输入端口或端口段 (如 443 或 10000-20000): ")
+			portStr := readLine()
+			minP, maxP, pErr := parsePortRange(portStr)
+			if pErr != nil {
+				printlnErr("端口无效", pErr.Error())
+				continue
+			}
+			fmt.Print("请输入来源 IP/CIDR (直接回车默认 0.0.0.0/0, 仅放行单IP可填 x.x.x.x/32): ")
+			srcCidr := readLine()
+			if srcCidr == "" {
+				srcCidr = "0.0.0.0/0"
+			} else if !strings.Contains(srcCidr, "/") {
+				srcCidr = srcCidr + "/32"
+			}
+			fmt.Print("请输入规则备注 (可选, 如 3x-ui 或 socks5, 直接回车留空): ")
+			desc := readLine()
+
+			newRules := make([]core.IngressSecurityRule, len(rules))
+			copy(newRules, rules)
+			addDesc := func() *string {
+				if desc == "" {
+					return nil
+				}
+				return common.String(desc)
+			}
+			if pChoice == "1" || pChoice == "3" {
+				newRules = append(newRules, core.IngressSecurityRule{
+					Protocol:    common.String("6"),
+					Source:      common.String(srcCidr),
+					Description: addDesc(),
+					TcpOptions: &core.TcpOptions{
+						DestinationPortRange: &core.PortRange{Min: common.Int(minP), Max: common.Int(maxP)},
+					},
+				})
+			}
+			if pChoice == "2" || pChoice == "3" {
+				newRules = append(newRules, core.IngressSecurityRule{
+					Protocol:    common.String("17"),
+					Source:      common.String(srcCidr),
+					Description: addDesc(),
+					UdpOptions: &core.UdpOptions{
+						DestinationPortRange: &core.PortRange{Min: common.Int(minP), Max: common.Int(maxP)},
+					},
+				})
+			}
+			_, updErr := networkClient.UpdateSecurityList(ctx, core.UpdateSecurityListRequest{
+				SecurityListId: sl.Id,
+				UpdateSecurityListDetails: core.UpdateSecurityListDetails{
+					IngressSecurityRules: newRules,
+					EgressSecurityRules:  sl.EgressSecurityRules,
+				},
+				RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+			})
+			if updErr != nil {
+				printlnErr("添加安全规则失败", updErr.Error())
+			} else {
+				fmt.Printf("%s安全规则添加成功，已即时生效！%s\n", cGreen, cReset)
+			}
+			pauseEnter("按回车键刷新规则列表...")
+
+		case "2":
+			fmt.Printf("%s警告: 将允许 0.0.0.0/0 访问全部协议与全部端口（仍受服务器本地防火墙保护）。%s\n确定添加? (输入 y 并回车): ", cYellow, cReset)
+			if !strings.EqualFold(readLine(), "y") {
+				continue
+			}
+			newRules := append(rules, core.IngressSecurityRule{
+				Protocol:    common.String("all"),
+				Source:      common.String("0.0.0.0/0"),
+				Description: common.String("oci-help allow all"),
+			})
+			_, updErr := networkClient.UpdateSecurityList(ctx, core.UpdateSecurityListRequest{
+				SecurityListId: sl.Id,
+				UpdateSecurityListDetails: core.UpdateSecurityListDetails{
+					IngressSecurityRules: newRules,
+					EgressSecurityRules:  sl.EgressSecurityRules,
+				},
+				RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+			})
+			if updErr != nil {
+				printlnErr("添加全放行规则失败", updErr.Error())
+			} else {
+				fmt.Printf("%s已添加全放行入站规则！%s\n", cGreen, cReset)
+			}
+			pauseEnter("按回车键刷新规则列表...")
+
+		case "3":
+			if len(rules) == 0 {
+				fmt.Printf("%s当前没有可删除的规则。%s\n", cYellow, cReset)
+				continue
+			}
+			fmt.Print("请输入要删除的规则序号 (直接回车取消): ")
+			idxStr := readLine()
+			if idxStr == "" {
+				continue
+			}
+			idx, convErr := strconv.Atoi(idxStr)
+			if convErr != nil || idx < 1 || idx > len(rules) {
+				fmt.Printf("%s序号输入错误。%s\n", cRed, cReset)
+				continue
+			}
+			r := rules[idx-1]
+			fmt.Printf("确定删除序号 %d (%s %s 端口 %s)? (输入 y 并回车): ",
+				idx, formatProtocolName(ptrStr(r.Protocol)), ptrStr(r.Source), formatIngressPortRange(r))
+			if !strings.EqualFold(readLine(), "y") {
+				continue
+			}
+			newRules := append(rules[:idx-1:idx-1], rules[idx:]...)
+			_, updErr := networkClient.UpdateSecurityList(ctx, core.UpdateSecurityListRequest{
+				SecurityListId: sl.Id,
+				UpdateSecurityListDetails: core.UpdateSecurityListDetails{
+					IngressSecurityRules: newRules,
+					EgressSecurityRules:  sl.EgressSecurityRules,
+				},
+				RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+			})
+			if updErr != nil {
+				printlnErr("删除安全规则失败", updErr.Error())
+			} else {
+				fmt.Printf("%s删除成功！%s\n", cGreen, cReset)
+			}
+			pauseEnter("按回车键刷新规则列表...")
+
+		default:
+			fmt.Printf("%s输入错误。%s\n", cRed, cReset)
+		}
+	}
+}
+
+// ==================== 功能 B：预留公网 IP 池清理与换绑 ====================
+
+func listReservedPublicIps() ([]core.PublicIp, error) {
+	var all []core.PublicIp
+	var nextPage *string
+	for {
+		req := core.ListPublicIpsRequest{
+			Scope:           core.ListPublicIpsScopeRegion,
+			CompartmentId:   common.String(oracle.Tenancy),
+			Lifetime:        core.ListPublicIpsLifetimeReserved,
+			Limit:           common.Int(100),
+			Page:            nextPage,
+			RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+		}
+		resp, err := networkClient.ListPublicIps(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Items...)
+		if resp.OpcNextPage == nil || len(resp.Items) == 0 {
+			break
+		}
+		nextPage = resp.OpcNextPage
+	}
+	return all, nil
+}
+
+func getPrivateIpById(privId *string) (core.PrivateIp, error) {
+	resp, err := networkClient.GetPrivateIp(ctx, core.GetPrivateIpRequest{
+		PrivateIpId:     privId,
+		RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+	})
+	return resp.PrivateIp, err
+}
+
+func manageReservedPublicIps() {
+	for {
+		fmt.Println("\n正在获取当前区域预留公网 IP 池...")
+		pubIps, err := listReservedPublicIps()
+		if err != nil {
+			printlnErr("获取预留公网IP列表失败", err.Error())
+			pauseEnter("按回车键返回主菜单...")
+			return
+		}
+		if len(pubIps) == 0 {
+			fmt.Printf("%s当前账号在 %s 暂无预留公网 IP。%s\n", cYellow, oracle.Region, cReset)
+			pauseEnter("按回车键返回主菜单...")
+			return
+		}
+
+		type pubRow struct {
+			Pub      core.PublicIp
+			IsIdle   bool
+			BindDesc string
+		}
+		var rows []pubRow
+		idleCount := 0
+		for _, pub := range pubIps {
+			row := pubRow{Pub: pub}
+			entType := strings.ToUpper(string(pub.AssignedEntityType))
+			entId := ""
+			if pub.AssignedEntityId != nil && *pub.AssignedEntityId != "" {
+				entId = *pub.AssignedEntityId
+			} else if pub.PrivateIpId != nil && *pub.PrivateIpId != "" {
+				entId = *pub.PrivateIpId
+				entType = "PRIVATE_IP"
+			}
+			if entId == "" {
+				row.IsIdle = true
+				row.BindDesc = "闲置未绑定"
+				idleCount++
+			} else if entType == "PRIVATE_IP" {
+				priv, pErr := getPrivateIpById(common.String(entId))
+				if pErr == nil {
+					tag := "附加"
+					if priv.IsPrimary != nil && *priv.IsPrimary {
+						tag = "主"
+					}
+					row.BindDesc = fmt.Sprintf("内网 %s (%s)", ptrStr(priv.IpAddress), tag)
+				} else {
+					row.BindDesc = "已绑定内网IP"
+				}
+			} else {
+				row.BindDesc = "已绑定(" + entType + ")"
+			}
+			rows = append(rows, row)
+		}
+
+		fmt.Printf("\n%s预留公网 IP 池%s\n(当前账号: %s | 区域: %s)\n\n", cGreen, cReset, oracleSection.Name(), oracle.Region)
+		fmt.Println("------------------------------------------------------------------")
+		fmt.Printf("%s  %s  %s  %s\n", padRight("序号", 4), padRight("公网IP", 16), padRight("状态/绑定对象", 24), "名称")
+		fmt.Println("------------------------------------------------------------------")
+		for i, r := range rows {
+			bindCol := padRight(r.BindDesc, 24)
+			if r.IsIdle {
+				bindCol = cYellow + bindCol + cReset
+			}
+			fmt.Printf("%s  %s  %s  %s\n",
+				padRight(strconv.Itoa(i+1), 4),
+				padRight(ptrStr(r.Pub.IpAddress), 16),
+				bindCol,
+				truncateWidth(ptrStr(r.Pub.DisplayName), 20))
+		}
+		fmt.Println("------------------------------------------------------------------")
+		fmt.Printf("共 %d 个预留公网 IP（其中闲置未绑定: %d 个）\n\n", len(rows), idleCount)
+		fmt.Printf("%s1: 一键释放全部闲置预留IP   2: 释放指定预留IP%s\n", cGreen, cReset)
+		fmt.Printf("%s3: 解绑指定预留IP(回池)     4: 将指定预留IP换绑到实例内网IP%s\n", cGreen, cReset)
+		fmt.Printf("%s0: 返回主菜单%s\n", cGreen, cReset)
+		fmt.Print("\n请输入操作序号: ")
+		op := readLine()
+		if op == "" || op == "0" {
+			return
+		}
+
+		switch op {
+		case "1":
+			if idleCount == 0 {
+				fmt.Printf("%s没有闲置未绑定的预留公网 IP。%s\n", cGreen, cReset)
+				time.Sleep(1 * time.Second)
+				continue
+			}
+			fmt.Printf("确定释放全部 %d 个闲置预留公网 IP（释放后不可找回原 IP）? (输入 y 并回车): ", idleCount)
+			if !strings.EqualFold(readLine(), "y") {
+				continue
+			}
+			for _, r := range rows {
+				if !r.IsIdle {
+					continue
+				}
+				_, delErr := deletePublicIp(r.Pub.Id)
+				if delErr != nil {
+					printlnErr("释放 "+ptrStr(r.Pub.IpAddress)+" 失败", delErr.Error())
+				} else {
+					fmt.Printf("%s已释放: %s%s\n", cGreen, ptrStr(r.Pub.IpAddress), cReset)
+				}
+			}
+			pauseEnter("按回车键刷新...")
+
+		case "2":
+			fmt.Print("请输入要删除释放的预留公网 IP 序号 (直接回车取消): ")
+			idxStr := readLine()
+			if idxStr == "" {
+				continue
+			}
+			idx, convErr := strconv.Atoi(idxStr)
+			if convErr != nil || idx < 1 || idx > len(rows) {
+				fmt.Printf("%s序号输入错误。%s\n", cRed, cReset)
+				continue
+			}
+			target := rows[idx-1]
+			fmt.Printf("确定删除释放预留 IP [%s]（当前: %s）? (输入 y 并回车): ", ptrStr(target.Pub.IpAddress), target.BindDesc)
+			if !strings.EqualFold(readLine(), "y") {
+				continue
+			}
+			_, delErr := deletePublicIp(target.Pub.Id)
+			if delErr != nil {
+				printlnErr("释放预留公网IP失败", delErr.Error())
+			} else {
+				fmt.Printf("%s释放成功！%s\n", cGreen, cReset)
+			}
+			pauseEnter("按回车键刷新...")
+
+		case "3":
+			fmt.Print("请输入要解绑（退回预留池）的预留公网 IP 序号 (直接回车取消): ")
+			idxStr := readLine()
+			if idxStr == "" {
+				continue
+			}
+			idx, convErr := strconv.Atoi(idxStr)
+			if convErr != nil || idx < 1 || idx > len(rows) {
+				fmt.Printf("%s序号输入错误。%s\n", cRed, cReset)
+				continue
+			}
+			target := rows[idx-1]
+			if target.IsIdle {
+				fmt.Printf("%s该 IP 当前已处于未绑定状态。%s\n", cYellow, cReset)
+				continue
+			}
+			fmt.Printf("确定解绑 [%s]（当前: %s）并退回预留池? (输入 y 并回车): ", ptrStr(target.Pub.IpAddress), target.BindDesc)
+			if !strings.EqualFold(readLine(), "y") {
+				continue
+			}
+			_, uErr := updatePublicIp(target.Pub.Id, common.String(""))
+			if uErr != nil {
+				printlnErr("解绑预留公网IP失败", uErr.Error())
+			} else {
+				fmt.Printf("%s解绑成功！该 IP 已回到预留池。%s\n", cGreen, cReset)
+			}
+			pauseEnter("按回车键刷新...")
+
+		case "4":
+			fmt.Print("请输入要换绑的预留公网 IP 序号 (直接回车取消): ")
+			idxStr := readLine()
+			if idxStr == "" {
+				continue
+			}
+			idx, convErr := strconv.Atoi(idxStr)
+			if convErr != nil || idx < 1 || idx > len(rows) {
+				fmt.Printf("%s序号输入错误。%s\n", cRed, cReset)
+				continue
+			}
+			targetPub := rows[idx-1]
+			// 列出当前账号下所有实例的所有私有 IP 供选择
+			var instances []core.Instance
+			var nextPage *string
+			for {
+				insList, np, lErr := ListInstances(ctx, computeClient, nextPage)
+				if lErr != nil {
+					printlnErr("获取实例列表失败", lErr.Error())
+					break
+				}
+				instances = append(instances, insList...)
+				if np == nil || len(insList) == 0 {
+					break
+				}
+				nextPage = np
+			}
+			type privTarget struct {
+				InsName string
+				Priv    core.PrivateIp
+				CurPub  string
+			}
+			var targets []privTarget
+			for _, ins := range instances {
+				if ins.LifecycleState == core.InstanceLifecycleStateTerminated {
+					continue
+				}
+				vnics, vErr := getInstanceVnics(ins.Id)
+				if vErr != nil || len(vnics) == 0 {
+					continue
+				}
+				vnic, pvErr := getPrimaryVnic(vnics)
+				if pvErr != nil {
+					continue
+				}
+				pairs, lpErr := listVnicIpPairs(vnic.Id)
+				if lpErr != nil {
+					continue
+				}
+				for _, pair := range pairs {
+					curPub := "未绑定"
+					if pair.HasPublic && pair.PublicIp.IpAddress != nil {
+						curPub = *pair.PublicIp.IpAddress
+					}
+					targets = append(targets, privTarget{InsName: ptrStr(ins.DisplayName), Priv: pair.PrivateIp, CurPub: curPub})
+				}
+			}
+			if len(targets) == 0 {
+				fmt.Printf("%s未找到可绑定的实例内网 IP。%s\n", cYellow, cReset)
+				pauseEnter("按回车键继续...")
+				continue
+			}
+			fmt.Println("\n可选目标内网 IP:")
+			fmt.Printf("%s  %s  %s  %s  %s\n", padRight("序号", 4), padRight("实例名称", 18), padRight("类型", 6), padRight("内网IP", 16), "当前公网IP")
+			fmt.Println("------------------------------------------------------------------")
+			for i, t := range targets {
+				tp := "附加"
+				if t.Priv.IsPrimary != nil && *t.Priv.IsPrimary {
+					tp = "主"
+				}
+				fmt.Printf("%s  %s  %s  %s  %s\n",
+					padRight(strconv.Itoa(i+1), 4),
+					padRight(truncateWidth(t.InsName, 18), 18),
+					padRight(tp, 6),
+					padRight(ptrStr(t.Priv.IpAddress), 16),
+					t.CurPub)
+			}
+			fmt.Print("\n请输入目标内网 IP 序号 (直接回车取消): ")
+			tStr := readLine()
+			if tStr == "" {
+				continue
+			}
+			tIdx, tConvErr := strconv.Atoi(tStr)
+			if tConvErr != nil || tIdx < 1 || tIdx > len(targets) {
+				fmt.Printf("%s序号输入错误。%s\n", cRed, cReset)
+				continue
+			}
+			dest := targets[tIdx-1]
+			fmt.Printf("确定将预留公网 IP [%s] 绑定到实例 [%s] 的内网 IP [%s]? (注意: 如该预留IP原已绑定其他机器会自动转移)(输入 y 并回车): ",
+				ptrStr(targetPub.Pub.IpAddress), dest.InsName, ptrStr(dest.Priv.IpAddress))
+			if !strings.EqualFold(readLine(), "y") {
+				continue
+			}
+			_, uErr := updatePublicIp(targetPub.Pub.Id, dest.Priv.Id)
+			if uErr != nil {
+				printlnErr("换绑预留公网IP失败", uErr.Error())
+			} else {
+				fmt.Printf("%s换绑成功！%s <==> %s%s\n", cGreen, ptrStr(targetPub.Pub.IpAddress), ptrStr(dest.Priv.IpAddress), cReset)
+			}
+			pauseEnter("按回车键刷新...")
+
+		default:
+			fmt.Printf("%s输入错误。%s\n", cRed, cReset)
+		}
+	}
+}
+
+// ==================== 功能 C：账号配额与剩余额度查询 ====================
+
+func getLimitsClient() (limits.LimitsClient, error) {
+	client, err := limits.NewLimitsClientWithConfigurationProvider(provider)
+	if err != nil {
+		return client, err
+	}
+	setProxyOrNot(&client.BaseClient)
+	return client, nil
+}
+
+func showAccountLimits() {
+	fmt.Println("\n正在查询账号配额与剩余额度...")
+	lc, err := getLimitsClient()
+	if err != nil {
+		printlnErr("创建 Limits 客户端失败", err.Error())
+		pauseEnter("按回车键返回主菜单...")
+		return
+	}
+
+	// 动态获取可用服务名，防止服务名差异报错
+	var svcNames []string
+	var nextPage *string
+	for {
+		resp, lErr := lc.ListServices(ctx, limits.ListServicesRequest{
+			CompartmentId:   common.String(oracle.Tenancy),
+			Limit:           common.Int(100),
+			Page:            nextPage,
+			RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+		})
+		if lErr != nil {
+			printlnErr("获取服务列表失败", lErr.Error())
+			pauseEnter("按回车键返回主菜单...")
+			return
+		}
+		for _, s := range resp.Items {
+			if s.Name != nil && *s.Name != "" {
+				svcNames = append(svcNames, *s.Name)
+			}
+		}
+		if resp.OpcNextPage == nil || len(resp.Items) == 0 {
+			break
+		}
+		nextPage = resp.OpcNextPage
+	}
+
+	targetSvcs := make([]string, 0)
+	for _, s := range svcNames {
+		sl := strings.ToLower(s)
+		if sl == "compute" || sl == "vcn" || sl == "block-storage" || sl == "virtual-network" {
+			targetSvcs = append(targetSvcs, s)
+		}
+	}
+
+	keywords := []string{
+		"reserved-public-ip",
+		"public-ip",
+		"vcn-count",
+		"standard-a1-core",
+		"standard-a1-memory",
+		"standard-e2-micro",
+		"total-storage-gb",
+		"volume-count",
+		"boot-volume",
+	}
+
+	printServiceLimits := func(svc string, filterKeywords bool) int {
+		shown := 0
+		var page *string
+		for {
+			resp, lErr := lc.ListLimitValues(ctx, limits.ListLimitValuesRequest{
+				CompartmentId:   common.String(oracle.Tenancy),
+				ServiceName:     common.String(svc),
+				Limit:           common.Int(100),
+				Page:            page,
+				RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+			})
+			if lErr != nil {
+				printlnErr("查询服务配额失败("+svc+")", lErr.Error())
+				break
+			}
+			for _, lv := range resp.Items {
+				name := ptrStr(lv.Name)
+				if filterKeywords {
+					matched := false
+					nl := strings.ToLower(name)
+					for _, kw := range keywords {
+						if strings.Contains(nl, kw) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						continue
+					}
+				}
+				var adPtr *string
+				adLabel := "区域"
+				if strings.EqualFold(string(lv.ScopeType), "AD") && lv.AvailabilityDomain != nil && *lv.AvailabilityDomain != "" {
+					adPtr = lv.AvailabilityDomain
+					adParts := strings.Split(*lv.AvailabilityDomain, ":")
+					adLabel = adParts[len(adParts)-1]
+				} else if strings.EqualFold(string(lv.ScopeType), "GLOBAL") {
+					adLabel = "全局"
+				}
+				limitVal := "-"
+				if lv.Value != nil {
+					limitVal = strconv.FormatInt(*lv.Value, 10)
+				}
+				usedStr := "-"
+				availStr := "-"
+				raResp, raErr := lc.GetResourceAvailability(ctx, limits.GetResourceAvailabilityRequest{
+					CompartmentId:      common.String(oracle.Tenancy),
+					ServiceName:        common.String(svc),
+					LimitName:          lv.Name,
+					AvailabilityDomain: adPtr,
+				})
+				if raErr == nil {
+					if raResp.ResourceAvailability.Used != nil {
+						usedStr = strconv.FormatInt(*raResp.ResourceAvailability.Used, 10)
+					}
+					if raResp.ResourceAvailability.Available != nil {
+						availStr = strconv.FormatInt(*raResp.ResourceAvailability.Available, 10)
+					}
+				}
+				fmt.Printf("%s  %s  %s  %s  %s  %s\n",
+					padRight(svc, 13),
+					padRight(truncateWidth(name, 30), 30),
+					padRight(truncateWidth(adLabel, 14), 14),
+					padRight(limitVal, 6),
+					padRight(usedStr, 5),
+					availStr)
+				shown++
+			}
+			if resp.OpcNextPage == nil || len(resp.Items) == 0 {
+				break
+			}
+			page = resp.OpcNextPage
+		}
+		return shown
+	}
+
+	fmt.Printf("\n%s账号常用配额与剩余额度%s\n(当前账号: %s | 区域: %s)\n\n", cGreen, cReset, oracleSection.Name(), oracle.Region)
+	fmt.Println("----------------------------------------------------------------------------")
+	fmt.Printf("%s  %s  %s  %s  %s  %s\n",
+		padRight("服务", 13),
+		padRight("配额项", 30),
+		padRight("范围", 14),
+		padRight("上限", 6),
+		padRight("已用", 5),
+		"剩余")
+	fmt.Println("----------------------------------------------------------------------------")
+	totalShown := 0
+	for _, svc := range targetSvcs {
+		totalShown += printServiceLimits(svc, true)
+	}
+	if totalShown == 0 {
+		fmt.Println("未匹配到常用关键字配额，可输入服务名查看完整明细。")
+	}
+	fmt.Println("----------------------------------------------------------------------------")
+	fmt.Print("\n如需查看某个服务的全部配额，请输入服务名 (如 compute / vcn / block-storage，直接回车返回): ")
+	customSvc := readLine()
+	if customSvc != "" {
+		fmt.Printf("\n%s服务 [%s] 全部配额明细%s\n", cCyan, customSvc, cReset)
+		fmt.Println("----------------------------------------------------------------------------")
+		printServiceLimits(customSvc, false)
+		fmt.Println("----------------------------------------------------------------------------")
+		pauseEnter("\n按回车键返回主菜单...")
+	}
+}
+
+// ==================== 功能 D：当月账单费用查询 ====================
+
+func getHomeRegionName() (string, error) {
+	resp, err := identityClient.ListRegionSubscriptions(ctx, identity.ListRegionSubscriptionsRequest{
+		TenancyId:       common.String(oracle.Tenancy),
+		RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, sub := range resp.Items {
+		if sub.IsHomeRegion != nil && *sub.IsHomeRegion && sub.RegionName != nil && *sub.RegionName != "" {
+			return *sub.RegionName, nil
+		}
+	}
+	return oracle.Region, nil
+}
+
+func showCurrentMonthCost() {
+	fmt.Println("\n正在查询账号主区域与当月实时账单...")
+	homeRegion, hrErr := getHomeRegionName()
+	if hrErr != nil {
+		printlnErr("获取主区域失败，尝试使用当前区域查询", hrErr.Error())
+		homeRegion = oracle.Region
+	}
+
+	uc, err := usageapi.NewUsageapiClientWithConfigurationProvider(provider)
+	if err != nil {
+		printlnErr("创建 UsageAPI 客户端失败", err.Error())
+		pauseEnter("按回车键返回主菜单...")
+		return
+	}
+	setProxyOrNot(&uc.BaseClient)
+	uc.SetRegion(homeRegion)
+
+	nowUTC := time.Now().UTC()
+	startUTC := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
+	endUTC := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
+
+	req := usageapi.RequestSummarizedUsagesRequest{
+		RequestSummarizedUsagesDetails: usageapi.RequestSummarizedUsagesDetails{
+			TenantId:         common.String(oracle.Tenancy),
+			TimeUsageStarted: &common.SDKTime{Time: startUTC},
+			TimeUsageEnded:   &common.SDKTime{Time: endUTC},
+			Granularity:      usageapi.RequestSummarizedUsagesDetailsGranularityEnum("MONTHLY"),
+			QueryType:        usageapi.RequestSummarizedUsagesDetailsQueryTypeEnum("COST"),
+			GroupBy:          []string{"service"},
+		},
+		RequestMetadata: getCustomRequestMetadataWithRetryPolicy(),
+	}
+
+	resp, err := uc.RequestSummarizedUsages(ctx, req)
+	if err != nil {
+		printlnErr("查询当月账单失败（纯免费号或无权限可能返回空/拒绝访问）", err.Error())
+		pauseEnter("按回车键返回主菜单...")
+		return
+	}
+
+	fmt.Printf("\n%s当月账单费用汇总%s\n(当前账号: %s | 主区域: %s)\n", cGreen, cReset, oracleSection.Name(), homeRegion)
+	fmt.Printf("统计区间(UTC): %s ~ %s\n\n", startUTC.Format("2006-01-02"), endUTC.Format("2006-01-02"))
+	fmt.Println("----------------------------------------------------")
+	fmt.Printf("%s  %s  %s\n", padRight("服务类别", 26), padRight("金额", 14), "币种")
+	fmt.Println("----------------------------------------------------")
+
+	var total float64
+	currency := ""
+	items := resp.UsageAggregation.Items
+	if len(items) == 0 {
+		fmt.Println("暂无产生计费记录 (当前消费可视为 0.00)")
+	} else {
+		for _, item := range items {
+			svc := ptrStr(item.Service)
+			var amt float64
+			if item.ComputedAmount != nil {
+				amt = float64(*item.ComputedAmount)
+			}
+			cur := ptrStr(item.Currency)
+			if currency == "" && cur != "-" {
+				currency = cur
+			}
+			total += amt
+			fmt.Printf("%s  %s  %s\n", padRight(truncateWidth(svc, 26), 26), padRight(fmt.Sprintf("%.4f", amt), 14), cur)
+		}
+	}
+	fmt.Println("----------------------------------------------------")
+	if currency == "" {
+		currency = "USD"
+	}
+	if total > 0 {
+		fmt.Printf("%s本月合计: %.4f %s（请留意是否有非预期计费项！）%s\n", cYellow, total, currency, cReset)
+	} else {
+		fmt.Printf("%s本月合计: %.4f %s%s\n", cGreen, total, currency, cReset)
+	}
+	pauseEnter("\n按回车键返回主菜单...")
+}
+
+// ==================== 功能 E：免 SSH 远程下发命令 ====================
+
+func getAgentClient() (computeinstanceagent.ComputeInstanceAgentClient, error) {
+	client, err := computeinstanceagent.NewComputeInstanceAgentClientWithConfigurationProvider(provider)
+	if err != nil {
+		return client, err
+	}
+	setProxyOrNot(&client.BaseClient)
+	return client, nil
+}
+
+// 构造非交互式 Netplan 应用脚本（使用 netplan generate + apply，避免 netplan try 等待回车超时）
+func buildNetplanApplyScript(privIps []string) string {
+	var b strings.Builder
+	b.WriteString("set -e\n")
+	b.WriteString(`IFACE=$(ip -4 -o addr show | awk '/inet 10\.0\./{print $2; exit}')` + "\n")
+	b.WriteString(`MASK=$(ip -4 -o addr show | awk '/inet 10\.0\./{split($4,a,"/"); print a[2]; exit}')` + "\n")
+	b.WriteString(`if [ -z "$IFACE" ] || [ -z "$MASK" ]; then echo "未能识别 10.0.x.x 主网卡或掩码"; exit 1; fi` + "\n")
+	b.WriteString(`if [ ! -f /etc/netplan/60-secondary-ips.yaml ]; then printf "network:\n  version: 2\n  ethernets:\n    %s:\n      dhcp4: true\n      addresses:\n" "$IFACE" | sudo tee /etc/netplan/60-secondary-ips.yaml > /dev/null; fi` + "\n")
+	for _, ip := range privIps {
+		b.WriteString(fmt.Sprintf(`sudo grep -q "%s/" /etc/netplan/60-secondary-ips.yaml || echo "        - %s/${MASK}" | sudo tee -a /etc/netplan/60-secondary-ips.yaml > /dev/null`+"\n", ip, ip))
+	}
+	b.WriteString("sudo chmod 600 /etc/netplan/60-secondary-ips.yaml\n")
+	b.WriteString("sudo netplan generate\n")
+	b.WriteString("sudo netplan apply\n")
+	b.WriteString("sleep 2\n")
+	b.WriteString("echo '=== 当前 Netplan ==='\n")
+	b.WriteString("sudo cat /etc/netplan/60-secondary-ips.yaml\n")
+	b.WriteString("echo '=== 出口公网IP验证 ==='\n")
+	b.WriteString(fmt.Sprintf("for ip in %s; do\n", strings.Join(privIps, " ")))
+	b.WriteString(`  printf "%-15s -> %s\n" "$ip" "$(curl -s --interface "$ip" --max-time 4 https://api.ipify.org || echo '无法出网')"` + "\n")
+	b.WriteString("done\n")
+	return b.String()
+}
+
+func executeAndPrintAgentCommand(ins core.Instance, displayName string, script string, timeoutSec int) {
+	if ins.AgentConfig != nil && ins.AgentConfig.IsManagementDisabled != nil && *ins.AgentConfig.IsManagementDisabled {
+		fmt.Printf("%s提示: 当前实例的 Oracle Cloud Agent 管理插件已禁用，无法免SSH下发命令。%s\n", cRed, cReset)
+		return
+	}
+	ac, err := getAgentClient()
+	if err != nil {
+		printlnErr("创建云助手客户端失败", err.Error())
+		return
+	}
+	compId := ins.CompartmentId
+	if compId == nil || *compId == "" {
+		compId = common.String(oracle.Tenancy)
+	}
+	if timeoutSec < 30 {
+		timeoutSec = 30
+	}
+	fmt.Printf("\n正在下发远程命令 [%s] 到实例 [%s] ...\n", displayName, ptrStr(ins.DisplayName))
+	createResp, err := ac.CreateInstanceAgentCommand(ctx, computeinstanceagent.CreateInstanceAgentCommandRequest{
+		CreateInstanceAgentCommandDetails: computeinstanceagent.CreateInstanceAgentCommandDetails{
+			CompartmentId:             compId,
+			DisplayName:               common.String(displayName),
+			ExecutionTimeOutInSeconds: common.Int(timeoutSec),
+			Target: &computeinstanceagent.InstanceAgentCommandTarget{
+				InstanceId: ins.Id,
+			},
+			Content: &computeinstanceagent.InstanceAgentCommandContent{
+				Source: computeinstanceagent.InstanceAgentCommandSourceViaTextDetails{
+					Text: common.String(script),
+				},
+				Output: computeinstanceagent.InstanceAgentCommandOutputViaTextDetails{},
+			},
+		},
+	})
+	if err != nil {
+		printlnErr("下发命令失败", err.Error())
+		return
+	}
+	cmdId := createResp.InstanceAgentCommand.Id
+	fmt.Println("命令已下发，正在等待服务器 Oracle Cloud Agent 执行返回（通常 5~25 秒）...")
+
+	deadline := time.Now().Add(time.Duration(timeoutSec+30) * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(3 * time.Second)
+		execResp, eErr := ac.GetInstanceAgentCommandExecution(ctx, computeinstanceagent.GetInstanceAgentCommandExecutionRequest{
+			InstanceAgentCommandId: cmdId,
+			InstanceId:             ins.Id,
+		})
+		if eErr != nil {
+			if se, ok := common.IsServiceError(eErr); ok && se.GetHTTPStatusCode() == 404 {
+				fmt.Print(".")
+				continue
+			}
+			fmt.Println()
+			printlnErr("查询命令执行结果失败", eErr.Error())
+			return
+		}
+		ex := execResp.InstanceAgentCommandExecution
+		state := strings.ToUpper(string(ex.LifecycleState))
+		if state == "ACCEPTED" || state == "IN_PROGRESS" || state == "" {
+			fmt.Print(".")
+			continue
+		}
+		fmt.Printf("\n%s执行完成，状态: %s (投递状态: %s)%s\n", cCyan, state, string(ex.DeliveryState), cReset)
+		fmt.Println("----------------------------------------")
+		if ex.Content != nil {
+			switch out := ex.Content.(type) {
+			case computeinstanceagent.InstanceAgentCommandExecutionOutputViaTextDetails:
+				if out.ExitCode != nil {
+					fmt.Printf("退出码: %d\n", *out.ExitCode)
+				}
+				if out.Message != nil && *out.Message != "" {
+					fmt.Printf("信息: %s\n", *out.Message)
+				}
+				if out.Text != nil && *out.Text != "" {
+					fmt.Println(strings.TrimSpace(*out.Text))
+				}
+			case *computeinstanceagent.InstanceAgentCommandExecutionOutputViaTextDetails:
+				if out != nil {
+					if out.ExitCode != nil {
+						fmt.Printf("退出码: %d\n", *out.ExitCode)
+					}
+					if out.Message != nil && *out.Message != "" {
+						fmt.Printf("信息: %s\n", *out.Message)
+					}
+					if out.Text != nil && *out.Text != "" {
+						fmt.Println(strings.TrimSpace(*out.Text))
+					}
+				}
+			default:
+				fmt.Printf("输出内容: %v\n", ex.Content)
+			}
+		} else {
+			fmt.Println("(无文本输出)")
+		}
+		fmt.Println("----------------------------------------")
+		return
+	}
+	fmt.Printf("\n%s等待命令执行结果超时，请稍后重试或确认服务器 Run Command 插件运行正常。%s\n", cYellow, cReset)
+}
+
+func manageRunCommand(ins core.Instance) {
+	for {
+		fmt.Printf("\n%s免 SSH 远程下发命令 (Oracle Cloud Agent)%s\n(实例: %s | 状态: %s)\n\n",
+			cGreen, cReset, ptrStr(ins.DisplayName), strings.TrimSpace(getInstanceState(ins.LifecycleState)))
+		fmt.Printf("%s1.%s 查看当前网卡与全部 IP (ip -4 addr)\n", cCyan, cReset)
+		fmt.Printf("%s2.%s 查看 Netplan 附加 IP 配置\n", cCyan, cReset)
+		fmt.Printf("%s3.%s 查看监听端口与防火墙状态 (ss / ufw)\n", cCyan, cReset)
+		fmt.Printf("%s4.%s 重启 3X-UI / x-ui 服务\n", cCyan, cReset)
+		fmt.Printf("%s5.%s 救砖: 临时关闭 ufw 防火墙并允许 SSH(22)\n", cCyan, cReset)
+		fmt.Printf("%s6.%s 自定义输入单行 Shell 命令执行\n", cCyan, cReset)
+		fmt.Printf("%s0.%s 返回实例详情\n", cCyan, cReset)
+		fmt.Print("\n请选择操作序号: ")
+		op := readLine()
+		if op == "" || op == "0" {
+			return
+		}
+		switch op {
+		case "1":
+			executeAndPrintAgentCommand(ins, "check-ip", "ip -4 -br addr", 60)
+		case "2":
+			executeAndPrintAgentCommand(ins, "check-netplan", "sudo ls -la /etc/netplan && sudo cat /etc/netplan/60-secondary-ips.yaml 2>&1 || true", 60)
+		case "3":
+			executeAndPrintAgentCommand(ins, "check-ports", "sudo ss -tulnp | head -n 40; echo '---UFW---'; sudo ufw status 2>&1 || true", 60)
+		case "4":
+			fmt.Print("确定重启 x-ui 服务? (输入 y 并回车): ")
+			if strings.EqualFold(readLine(), "y") {
+				executeAndPrintAgentCommand(ins, "restart-xui", "sudo systemctl restart x-ui && sudo systemctl status x-ui --no-pager | head -n 15", 60)
+			}
+		case "5":
+			fmt.Printf("%s将执行: 关闭 ufw 并清空拦截规则以恢复 SSH 访问。%s\n确定执行? (输入 y 并回车): ", cYellow, cReset)
+			if strings.EqualFold(readLine(), "y") {
+				executeAndPrintAgentCommand(ins, "rescue-fw", "sudo ufw allow 22/tcp 2>&1 || true; sudo ufw disable 2>&1 || true; sudo iptables -P INPUT ACCEPT; sudo iptables -F", 60)
+			}
+		case "6":
+			fmt.Print("请输入要执行的 Shell 命令 (直接回车取消): ")
+			customCmd := readLine()
+			if customCmd == "" {
+				continue
+			}
+			fmt.Printf("确定在实例 [%s] 上执行:\n  %s\n(输入 y 并回车): ", ptrStr(ins.DisplayName), customCmd)
+			if strings.EqualFold(readLine(), "y") {
+				executeAndPrintAgentCommand(ins, "custom-cmd", customCmd, 90)
+			}
+		default:
+			fmt.Printf("%s输入错误。%s\n", cRed, cReset)
+			continue
+		}
+		pauseEnter("\n按回车键继续...")
 	}
 }
